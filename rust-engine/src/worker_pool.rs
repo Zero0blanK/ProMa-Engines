@@ -1,0 +1,455 @@
+//! Ephemeral micro-JVM DEX worker pool driven over newline-delimited JSON-RPC on stdin/stdout.
+//!
+//! Design:
+//! - Zero JVM process at startup -> 0 MB Java RAM while idle or serving cached responses.
+//! - Spawns `java -Xmx<heap>m -XX:+UseSerialGC -Xss8m -cp <worker;libs> engine.WorkerMainKt`
+//!   lazily on the first live DEX call or APK conversion.
+//! - Auto-kills the worker after `idle_timeout` with zero active calls -> returns to 0 MB Java RAM.
+//! - Kills & recycles the worker cleanly on per-call timeout or unexpected EOF.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
+
+const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_MAX_HEAP_MB: u64 = 128;
+const WORKER_READY_TIMEOUT_SECS: u64 = 45;
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    pub data_dir: PathBuf,
+    pub java_bin: PathBuf,
+    pub engine_jar: PathBuf,
+    pub libs_jar: PathBuf,
+    pub max_heap_mb: u64,
+    pub idle_timeout: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerCallError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl WorkerCallError {
+    pub fn new(status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: msg.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerReply {
+    id: u64,
+    ok: bool,
+    #[serde(default = "default_status")]
+    status: u16,
+    #[serde(default)]
+    data: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn default_status() -> u16 {
+    200
+}
+
+#[derive(Serialize)]
+struct WorkerReq<'a> {
+    id: u64,
+    op: &'a str,
+    params: Value,
+}
+
+struct LiveWorker {
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, WorkerCallError>>>>>,
+    child: Mutex<Child>,
+    last_used: Mutex<Instant>,
+    next_id: AtomicU64,
+}
+
+impl LiveWorker {
+    async fn is_idle(&self) -> bool {
+        self.pending.lock().await.is_empty()
+    }
+
+    async fn terminate(&self) {
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+#[derive(Clone)]
+pub struct DexWorkerPool {
+    config: Arc<WorkerConfig>,
+    live: Arc<Mutex<Option<Arc<LiveWorker>>>>,
+    spawn_lock: Arc<Mutex<()>>,
+}
+
+impl DexWorkerPool {
+    pub fn new(config: WorkerConfig) -> Self {
+        let pool = Self {
+            config: Arc::new(config),
+            live: Arc::new(Mutex::new(None)),
+            spawn_lock: Arc::new(Mutex::new(())),
+        };
+
+        // Background idle reaper: kills the micro-JVM when unused so Java RAM drops back to 0 MB.
+        let live_ref = Arc::clone(&pool.live);
+        let idle_timeout = pool.config.idle_timeout;
+        if idle_timeout > Duration::ZERO {
+            tokio::spawn(async move {
+                let tick = Duration::from_secs(5).min(idle_timeout);
+                loop {
+                    tokio::time::sleep(tick).await;
+                    let stale = {
+                        let mut guard = live_ref.lock().await;
+                        let should_reap = match guard.as_ref() {
+                            Some(w) => {
+                                w.is_idle().await
+                                    && w.last_used.lock().await.elapsed() >= idle_timeout
+                            }
+                            None => false,
+                        };
+                        if should_reap {
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(w) = stale {
+                        w.terminate().await;
+                    }
+                }
+            });
+        }
+
+        pool
+    }
+
+    pub async fn is_worker_alive(&self) -> bool {
+        self.live.lock().await.is_some()
+    }
+
+    pub fn is_worker_configured(&self) -> bool {
+        self.config.engine_jar.is_file() && self.config.libs_jar.is_file()
+    }
+
+    pub async fn shutdown(&self) {
+        let worker = self.live.lock().await.take();
+        if let Some(w) = worker {
+            w.terminate().await;
+        }
+    }
+
+    pub async fn unload_package(&self, cache_key: &str) {
+        let worker = self.live.lock().await.clone();
+        if worker.is_some() {
+            let _ = self
+                .call("unload", json!({ "cacheKey": cache_key }), Duration::from_secs(5))
+                .await;
+        }
+    }
+
+    pub async fn call(
+        &self,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, WorkerCallError> {
+        let worker = self.get_or_spawn().await?;
+        *worker.last_used.lock().await = Instant::now();
+
+        let id = worker.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        worker.pending.lock().await.insert(id, tx);
+
+        let mut line = serde_json::to_string(&WorkerReq { id, op, params })
+            .map_err(|e| WorkerCallError::new(500, format!("Serialize worker req failed: {e}")))?;
+        line.push('\n');
+
+        {
+            let mut stdin = worker.stdin.lock().await;
+            if let Err(e) = stdin.write_all(line.as_bytes()).await {
+                worker.pending.lock().await.remove(&id);
+                self.shutdown().await;
+                return Err(WorkerCallError::new(502, format!("Worker stdin write failed: {e}")));
+            }
+            let _ = stdin.flush().await;
+        }
+
+        let res = tokio::time::timeout(timeout, rx).await;
+        *worker.last_used.lock().await = Instant::now();
+
+        match res {
+            Ok(Ok(inner)) => inner,
+            Ok(Err(_)) => {
+                self.shutdown().await;
+                Err(WorkerCallError::new(502, "DEX worker exited unexpectedly"))
+            }
+            Err(_) => {
+                worker.pending.lock().await.remove(&id);
+                // Kill hung worker so stuck extension threads don't leak memory.
+                self.shutdown().await;
+                Err(WorkerCallError::new(504, "Upstream source timed out"))
+            }
+        }
+    }
+
+    async fn get_or_spawn(&self) -> Result<Arc<LiveWorker>, WorkerCallError> {
+        if let Some(existing) = self.live.lock().await.clone() {
+            return Ok(existing);
+        }
+
+        let _guard = self.spawn_lock.lock().await;
+        if let Some(existing) = self.live.lock().await.clone() {
+            return Ok(existing);
+        }
+
+        if !self.config.engine_jar.is_file() || !self.config.libs_jar.is_file() {
+            return Err(WorkerCallError::new(
+                502,
+                format!(
+                    "DEX worker jars not found (engine={}, libs={})",
+                    self.config.engine_jar.display(),
+                    self.config.libs_jar.display()
+                ),
+            ));
+        }
+
+        let cp_sep = if cfg!(windows) { ";" } else { ":" };
+        let classpath = format!(
+            "{}{}{}",
+            self.config.engine_jar.display(),
+            cp_sep,
+            self.config.libs_jar.display()
+        );
+
+        let mut cmd = Command::new(&self.config.java_bin);
+        cmd.arg(format!("-Xmx{}m", self.config.max_heap_mb))
+            .arg("-Xms16m")
+            .arg("-XX:+UseSerialGC")
+            .arg("-XX:MaxMetaspaceSize=160m")
+            .arg("-Xss8m")
+            .arg("-Dfile.encoding=UTF-8")
+            .arg("-Dstdout.encoding=UTF-8")
+            .arg("-Djava.awt.headless=true")
+            .arg("-cp")
+            .arg(&classpath)
+            .arg("engine.WorkerMainKt")
+            .env("ANIME_ENGINE_DATA", &self.config.data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| WorkerCallError::new(502, format!("Failed to launch micro-JVM worker: {e}")))?;
+
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| {
+            WorkerCallError::new(502, "Worker stdin unavailable")
+        })?));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorkerCallError::new(502, "Worker stdout unavailable"))?;
+
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+
+        // Wait for `{"ready":true}` banner line from WorkerMain.kt.
+        let ready = tokio::time::timeout(Duration::from_secs(WORKER_READY_TIMEOUT_SECS), async {
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf).await {
+                    Ok(0) => return Err("DEX worker exited before reporting ready".to_string()),
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&line_buf);
+                        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                            if v.get("ready").and_then(|r| r.as_bool()) == Some(true) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(e) => return Err(format!("Failed reading worker stdout: {e}")),
+                }
+            }
+        })
+        .await;
+
+        match ready {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                let _ = child.kill().await;
+                return Err(WorkerCallError::new(502, msg));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(WorkerCallError::new(504, "Timed out starting DEX worker"));
+            }
+        }
+
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, WorkerCallError>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let worker = Arc::new(LiveWorker {
+            stdin,
+            pending: Arc::clone(&pending),
+            child: Mutex::new(child),
+            last_used: Mutex::new(Instant::now()),
+            next_id: AtomicU64::new(1),
+        });
+
+        let live_ref = Arc::clone(&self.live);
+        let pending_ref = Arc::clone(&pending);
+        tokio::spawn(async move {
+            let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(reply) = serde_json::from_str::<WorkerReply>(trimmed) else {
+                            continue;
+                        };
+                        if let Some(tx) = pending_ref.lock().await.remove(&reply.id) {
+                            if reply.ok {
+                                let _ = tx.send(Ok(reply.data.unwrap_or(Value::Null)));
+                            } else {
+                                let _ = tx.send(Err(WorkerCallError::new(
+                                    reply.status,
+                                    reply.error.unwrap_or_else(|| "Extension error".to_string()),
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut p = pending_ref.lock().await;
+            for (_, tx) in p.drain() {
+                let _ = tx.send(Err(WorkerCallError::new(502, "DEX worker exited")));
+            }
+            *live_ref.lock().await = None;
+        });
+
+        *self.live.lock().await = Some(Arc::clone(&worker));
+        Ok(worker)
+    }
+}
+
+pub fn resolve_worker_config(data_dir: PathBuf) -> WorkerConfig {
+    let java_bin = resolve_java_bin();
+    let (engine_jar, libs_jar) = resolve_worker_jars();
+    let max_heap_mb = std::env::var("ANIME_ENGINE_WORKER_MAX_HEAP_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|m| m.clamp(64, 512))
+        .unwrap_or(DEFAULT_MAX_HEAP_MB);
+    let idle_ms = std::env::var("ANIME_ENGINE_WORKER_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
+
+    WorkerConfig {
+        data_dir,
+        java_bin,
+        engine_jar,
+        libs_jar,
+        max_heap_mb,
+        idle_timeout: Duration::from_millis(idle_ms),
+    }
+}
+
+fn resolve_java_bin() -> PathBuf {
+    let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
+    if let Ok(explicit) = std::env::var("ANIME_ENGINE_JAVA_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let p = PathBuf::from(java_home).join("bin").join(exe_name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
+fn find_jars_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let libs = dir.join("projektmanga-anime-engine-libs.jar");
+    if !libs.is_file() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("projektmanga-anime-engine-")
+                && name.ends_with(".jar")
+                && name != "projektmanga-anime-engine-libs.jar"
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop().map(|engine| (engine, libs))
+}
+
+fn resolve_worker_jars() -> (PathBuf, PathBuf) {
+    if let (Ok(e), Ok(l)) = (
+        std::env::var("ANIME_ENGINE_WORKER_JAR"),
+        std::env::var("ANIME_ENGINE_LIBS_JAR"),
+    ) {
+        return (PathBuf::from(e), PathBuf::from(l));
+    }
+
+    let mut search_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            search_dirs.push(dir.join("worker"));
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    search_dirs.push(manifest_dir.join("../engine/build/release"));
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd.join("engine/build/release"));
+    }
+
+    for dir in search_dirs {
+        if let Some(pair) = find_jars_in_dir(&dir) {
+            return pair;
+        }
+    }
+
+    (
+        PathBuf::from("projektmanga-anime-engine.jar"),
+        PathBuf::from("projektmanga-anime-engine-libs.jar"),
+    )
+}

@@ -127,7 +127,7 @@ private fun buildPreferenceScreen(source: ConfigurableAnimeSource): PreferenceSc
     return screen
 }
 
-private fun preferenceTypeOf(pref: Preference): String =
+internal fun preferenceTypeOf(pref: Preference): String =
     when (pref) {
         is SwitchPreferenceCompat -> "switch"
         is CheckBoxPreference -> "checkbox"
@@ -143,7 +143,7 @@ private fun preferenceTypeOf(pref: Preference): String =
             }
     }
 
-private fun Preference.toDto(position: Int): PreferenceDto {
+internal fun Preference.toDto(position: Int): PreferenceDto {
     val type = preferenceTypeOf(this)
     val current = runCatching { currentValue }.getOrNull()
     val default = runCatching { defaultValue }.getOrNull()

@@ -1,0 +1,22 @@
+[package]
+name = "projektmanga-anime-engine"
+version = "0.4.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Ultra-low-RAM Rust unified Anime (Aniyomi) + Manga (Tachiyomi/Mihon) APK extension engine with ephemeral micro-JVM DEX worker."
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

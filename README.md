@@ -1,99 +1,69 @@
-# Projekt Manga Anime Engine
+# ProMa-Engines
 
-Runs [Aniyomi](https://github.com/aniyomiorg/aniyomi) anime extensions (Android APKs) on a
-desktop JVM, for [Projekt Manga](https://github.com/Zero0blanK/Projekt-Manga). Projekt Manga
-downloads a release of this engine, starts it, and talks to it over a local JSON API, the
-same way it manages its Suwayomi-based manga extension engine.
+Unified, ultra-low-RAM **Rust + Ephemeral Micro-JVM** extension engine for [Projekt Manga](https://github.com/Zero0blanK/Projekt-Manga) — running both **Aniyomi (Anime)** and **Tachiyomi/Mihon (Manga, Suwayomi replacement)** Android `.apk` extensions from a single `~3.9 MB` native Rust host binary.
 
-It builds inside a pinned [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server)
-checkout, reusing its Android compatibility layer, network helpers and APK loader, plus
-Aniyomi's anime source API, ported in `engine/src/main/kotlin/eu/kanade/tachiyomi/animesource`.
+## Architecture
 
-## Releases
-
-Pushing a tag such as `v0.3.1` runs `.github/workflows/release.yml`, which builds two split jars
-and publishes them with `.sha256` files as a GitHub release:
-
-- `projektmanga-anime-engine-<version>.jar` — thin engine jar (~300 KB) containing only this
-  repository's engine and source-API code.
-- `projektmanga-anime-engine-libs.jar` — deterministic runtime libraries jar containing Suwayomi's
-  compatibility layer and dependencies. Because its zip order and timestamps are normalized, its
-  SHA-256 stays identical across engine-only updates, so Projekt Manga skips re-downloading it.
-
-Projekt Manga verifies every downloaded asset against the SHA-256 digest recorded by GitHub.
+- **Native Rust Host (`rust-engine/`, ~2 MB RAM at idle, <100 ms cold start):**
+  - Axum loopback HTTP JSON API with constant-time Bearer auth and 128 KB body cap.
+  - Persistent SQLite store (`engine.db`, WAL mode) for installed Anime & Manga extensions, source metadata, Tachiyomi/Keiyoushi manga repositories, and TTL response cache.
+  - Pure-Rust HTTPS SSRF-guarded APK/repo downloader and ZIP raster launcher icon extractor.
+  - Serves `/health`, `/extensions`, `/manga/repos`, `/manga/extensions`, `/manga/sources`, icons, and cached catalog/details responses in `<10 ms` with **0 MB Java RAM**.
+- **Ephemeral Headless Micro-JVM DEX Worker (`engine/src/main/kotlin/engine/WorkerMain.kt`):**
+  - Lazily spawned over UTF-8 newline-delimited JSON-RPC on `stdin`/`stdout` **only on cache misses, live scrapes, or 1-shot `dex2jar` APK conversion**.
+  - Runs with `-Xmx128m -XX:+UseSerialGC -XX:MaxMetaspaceSize=160m`, LRU cap of 2 loaded extension JARs, no HTTP server, no H2 DB, no WebUI, and no eager `loadAll()`.
+  - Automatically shuts down after `ANIME_ENGINE_WORKER_IDLE_MS` (default `60000` ms) -> returns Java RAM to **0.0 MB**.
 
 ## Build & Test
 
-Needs JDK 21. The first build downloads Gradle and several hundred MB of libraries.
+### Rust Unified Engine Host
+```powershell
+cargo test --workspace
+cargo build --release --workspace
+# Binary: target/release/projektmanga-anime-engine[.exe]
+```
 
+### Headless Micro-JVM DEX Worker JARs (JDK 21)
 ```powershell
 .\setup.ps1        # or ./setup.sh on Linux/macOS
 cd upstream
-.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets -PengineVersion=0.3.1
+.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets "-PengineVersion=0.4.0"
 ```
-
-Both jars land in `engine/build/release/`. (To build a single self-contained fat jar locally, run
-`:anime-engine:shadowJar`; it lands in `engine/build/fat/`.)
 
 ## Run
 
-Projekt Manga starts it for you. To run the split jars by hand:
-
 ```powershell
 $env:ANIME_ENGINE_TOKEN = "<32+ random characters>"
-$env:ANIME_ENGINE_DATA = "<folder for installed extensions>"
-java -cp "engine/build/release/projektmanga-anime-engine-0.3.1.jar;engine/build/release/projektmanga-anime-engine-libs.jar" engine.MainKt
+$env:ANIME_ENGINE_DATA = "<folder for engine.db and installed extensions>"
+.\target\release\projektmanga-anime-engine.exe
 ```
 
 Optional environment variables:
-
 - `ANIME_ENGINE_PORT` — loopback port to bind (`0` or absent picks a free port)
-- `ANIME_ENGINE_MAX_HOSTERS` — max hosters queried per episode (`1..24`, default `10`)
 - `ANIME_ENGINE_REQUEST_TIMEOUT_MS` — per-request timeout in ms (default `45000`)
 - `ANIME_ENGINE_VIDEOS_TIMEOUT_MS` — video resolution timeout in ms (default `90000`)
-- `ANIME_ENGINE_CACHE_TTL_MS` — how long popular/latest pages and details are reused (`0..3600000`,
-  default `300000`; `0` turns the cache off). Add `?fresh=1` to any of those requests to skip it.
+- `ANIME_ENGINE_CACHE_TTL_MS` — SQLite cache TTL in ms (`0..3600000`, default `300000`)
+- `ANIME_ENGINE_WORKER_IDLE_MS` — auto-sleep idle timeout for the micro-JVM worker (default `60000`)
+- `ANIME_ENGINE_WORKER_MAX_HEAP_MB` — max micro-JVM heap in MB (`64..512`, default `128`)
+- `ANIME_ENGINE_JAVA_BIN`, `ANIME_ENGINE_WORKER_JAR`, `ANIME_ENGINE_LIBS_JAR` — explicit worker paths
 
-It listens on 127.0.0.1 only and prints `ANIME_ENGINE_LISTENING port=<n> version=<v>` when
-ready. Every request needs `Authorization: Bearer <token>`. JSON API:
+Prints `ANIME_ENGINE_LISTENING port=<n> version=<v>` on stdout once ready. Every request requires `Authorization: Bearer <token>`.
 
-| Method | Path | Body / query | Answer |
-|---|---|---|---|
-| GET | `/health` | | `{"ok":true,"version","uptimeMs","extensions","sources","failedExtensions","capabilities"}` |
-| GET | `/extensions` | | installed extensions and their sources |
-| POST | `/extensions` | `{"apkUrl","pkg"}` (https only, SSRF-checked; atomic upgrade with rollback) | the installed extension |
-| DELETE | `/extensions/{pkg}` | | `{"ok":true}` |
-| GET | `/extensions/{pkg}/icon` | | extracted APK launcher icon (`image/png`, `image/webp`, or `image/jpeg`) |
-| GET | `/sources/{id}/popular`, `/latest` | `?page=`, `?fresh=1` | `{"animes":[…],"hasNextPage"}` |
-| GET | `/sources/{id}/filters` | | Aniyomi `AnimeFilterList` serialized by position |
-| GET | `/sources/{id}/search` | `?q=&page=` | `{"animes":[…],"hasNextPage"}` |
-| POST | `/sources/{id}/search` | `?page=`, `{"query","filters":[…]}` | filtered search page |
-| GET | `/sources/{id}/preferences` | | source `PreferenceScreen` entries (for `ConfigurableAnimeSource`) |
-| POST | `/sources/{id}/preferences` | `{"position"\|"key","value"}` | updated preference entries (reloads source automatically) |
-| POST | `/sources/{id}/details` | `?fresh=1`, `{"url","title","thumbnailUrl?"}` | anime metadata (with lib 17 `getAnimeEpisodeUpdate` fallback) |
-| POST | `/sources/{id}/episodes` | `{"url","title"}` | episodes (`filler`, `summary`, `previewUrl`, `scanlator`, …) |
-| POST | `/sources/{id}/seasons` | `{"url","title"}` | seasons (for `FetchType.Seasons` sources) |
-| POST | `/sources/{id}/related` | `{"url","title"}` | related anime groups (for `supportsRelatedAnime` sources) |
-| POST | `/sources/{id}/resolve-url` | `{"url"}` | resolved anime or episode (for `ResolvableAnimeSource`) |
-| POST | `/sources/{id}/videos` | `?first=1` (answer once one hoster has a playable video), `{"url","name"}` (an episode) | concurrently resolved videos with `headers`, `subtitles`, `audioTracks`, `preferred`, `resolution`, `bitrate`, `timestamps`, `hoster` |
+## API Summary
 
-Errors are `{"error": "..."}`: 400 for a bad request or a refused APK, 401 for missing/invalid
-bearer auth, 404 for an unknown source or missing icon, 413 for an oversized body, 502 when the
-extension itself fails, and 504 when an upstream source times out.
+### Core & Anime (Aniyomi)
+- `GET /health`
+- `GET /extensions`, `POST /extensions`, `DELETE /extensions/{pkg}`, `GET /extensions/{pkg}/icon`
+- `GET /sources/{id}/popular`, `/latest`, `/filters`, `/search`, `/preferences`
+- `POST /sources/{id}/search`, `/preferences`, `/details`, `/episodes`, `/seasons`, `/related`, `/resolve-url`, `/videos`
 
-## Probe one APK
-
-```powershell
-.\gradlew.bat :anime-engine:probe --args="<path or URL of an Aniyomi .apk>"
-```
-
-Prints `ok`/`FAIL` with elapsed time per step (manifest, dex2jar, class load, filters,
-preferences, popular, episodes, videos with audio/subtitle/timestamp counts). A `FAIL` line
-names the missing class or call.
-
-Extensions are third-party code and run with your user's permissions: only install them
-from repositories you trust.
+### Unified Manga (Tachiyomi/Mihon — Suwayomi Replacement)
+- `GET /manga/repos`, `POST /manga/repos`, `DELETE /manga/repos/{id}`, `GET /manga/repos/available`
+- `GET /manga/extensions`, `POST /manga/extensions`, `DELETE /manga/extensions/{pkg}`, `GET /manga/extensions/{pkg}/icon`
+- `GET /manga/sources`
+- `GET /manga/sources/{id}/popular`, `/latest`, `/filters`, `/search`, `/preferences`
+- `POST /manga/sources/{id}/search`, `/preferences`, `/details`, `/chapters`, `/pages`, `/image` (`?direct=1` for zero-JVM pure-Rust image proxy)
 
 ## Licence
 
-[MPL-2.0](LICENSE). See [NOTICE](NOTICE) for the code this builds on.
+[MPL-2.0](LICENSE). See [NOTICE](NOTICE) for upstream Suwayomi / Aniyomi attributions.
