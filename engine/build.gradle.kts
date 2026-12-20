@@ -1,6 +1,6 @@
-// Projekt Manga Anime Engine, built inside the pinned Suwayomi-Server checkout (see
-// ../setup.ps1 / ../setup.sh), which provides the Android compatibility layer, OkHttp/Jsoup
-// network helpers and the APK loader.
+// ProMa-Engines headless micro-JVM worker, built inside the pinned Suwayomi-Server checkout
+// (see ../setup.ps1 / ../setup.sh), which provides the Android compatibility layer,
+// OkHttp/Jsoup network helpers, and the APK/DEX loader.
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 
 plugins {
@@ -57,15 +57,15 @@ tasks {
             exclude("spike/**")
             isPreserveFileTimestamps = false
             isReproducibleFileOrder = true
-            archiveBaseName.set("projektmanga-anime-engine")
+            archiveBaseName.set("proma-engines")
             archiveVersion.set(engineVersion)
             archiveClassifier.set("")
             destinationDirectory.set(layout.buildDirectory.dir("release"))
             manifest {
                 attributes(
                     "Main-Class" to "engine.MainKt",
-                    "Class-Path" to "projektmanga-anime-engine-libs.jar",
-                    "Implementation-Title" to "Projekt Manga Anime Engine",
+                    "Class-Path" to "proma-engines-libs.jar",
+                    "Implementation-Title" to "ProMa-Engines Worker",
                     "Implementation-Version" to engineVersion,
                 )
             }
@@ -82,11 +82,11 @@ tasks {
             isZip64 = true
             isPreserveFileTimestamps = false
             isReproducibleFileOrder = true
-            archiveFileName.set("projektmanga-anime-engine-libs.jar")
+            archiveFileName.set("proma-engines-libs.jar")
             destinationDirectory.set(layout.buildDirectory.dir("release"))
             manifest {
                 attributes(
-                    "Implementation-Title" to "Projekt Manga Anime Engine Libraries",
+                    "Implementation-Title" to "ProMa-Engines Libraries",
                     "Multi-Release" to true,
                 )
             }
@@ -112,14 +112,14 @@ tasks {
         isZip64 = true
         isPreserveFileTimestamps = false
         isReproducibleFileOrder = true
-        archiveBaseName.set("projektmanga-anime-engine")
+        archiveBaseName.set("proma-engines")
         archiveVersion.set(engineVersion)
         archiveClassifier.set("all")
         destinationDirectory.set(layout.buildDirectory.dir("fat"))
         manifest {
             attributes(
                 "Main-Class" to "engine.MainKt",
-                "Implementation-Title" to "Projekt Manga Anime Engine",
+                "Implementation-Title" to "ProMa-Engines",
                 "Implementation-Version" to engineVersion,
                 "Multi-Release" to true,
             )

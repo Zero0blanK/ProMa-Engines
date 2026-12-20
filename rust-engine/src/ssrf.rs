@@ -105,7 +105,7 @@ pub fn build_no_redirect_client() -> reqwest::Client {
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(120))
-        .user_agent(format!("projektmanga-anime-engine/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("ProMa-Engines/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("build reqwest client")
 }

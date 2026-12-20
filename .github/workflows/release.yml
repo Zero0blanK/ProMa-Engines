@@ -37,13 +37,13 @@ jobs:
         include:
           - os: windows-latest
             asset: proma-engines-windows-x86_64.exe
-            bin: target/release/projektmanga-anime-engine.exe
+            bin: target/release/proma-engines.exe
           - os: ubuntu-latest
             asset: proma-engines-linux-x86_64
-            bin: target/release/projektmanga-anime-engine
+            bin: target/release/proma-engines
           - os: macos-latest
             asset: proma-engines-macos-aarch64
-            bin: target/release/projektmanga-anime-engine
+            bin: target/release/proma-engines
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

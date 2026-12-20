@@ -1,11 +1,96 @@
-Projekt Manga Anime Engine is licensed under the Mozilla Public License 2.0 (LICENSE).
+ProMa-Engines
+Copyright (c) 2026 Zero0blanK and ProMa-Engines contributors
+https://github.com/Zero0blanK/ProMa-Engines
 
-It builds on:
+ProMa-Engines is licensed under the Mozilla Public License Version 2.0 (MPL-2.0).
+A complete copy of the license is provided in the LICENSE file.
 
-- Aniyomi's source-api (https://github.com/aniyomiorg/aniyomi, commit 97414446b8a9),
-  licensed under the Apache License 2.0. engine/src/main/kotlin/eu/kanade/tachiyomi/animesource/**
-  is ported from it; changes: Android-app and multiplatform-only imports replaced so it
-  compiles on the JVM (see the header line in each file).
-- Suwayomi-Server (https://github.com/Suwayomi/Suwayomi-Server, commit 4081b05f0245),
-  licensed under the Mozilla Public License 2.0. Its code is fetched by setup.ps1/setup.sh,
-  not copied into this repository, and is part of the released jar.
+In accordance with MPL-2.0 Section 3.2 (Distribution of Executable Form), the
+Source Code Form of ProMa-Engines — including all build scripts required to
+reproduce the released binaries and worker JARs — is available at:
+  https://github.com/Zero0blanK/ProMa-Engines
+
+================================================================================
+UPSTREAM PROJECTS & PORTED CODE
+================================================================================
+
+1. Suwayomi-Server (MPL-2.0)
+   Upstream: https://github.com/Suwayomi/Suwayomi-Server
+   Pinned commit: 4081b05f02456ec099c85127dfa5253e968d48a7
+   License: Mozilla Public License Version 2.0
+   Usage:
+     Suwayomi-Server (including its AndroidCompat runtime, server-config,
+     NetworkHelper, Tachiyomi manga source runtime, and APK/DEX loader) is
+     fetched at build time by setup.ps1 / setup.sh (not committed into this
+     repository) and packaged into the released proma-engines-libs.jar
+     runtime artifact.
+
+2. Aniyomi (Apache-2.0)
+   Upstream: https://github.com/aniyomiorg/aniyomi
+   Pinned commit: 97414446b8a9
+   License: Apache License, Version 2.0
+   Ported files in this repository:
+     - engine/src/main/kotlin/eu/kanade/tachiyomi/animesource/**
+     - engine/src/main/kotlin/eu/kanade/tachiyomi/torrentutils/**
+   Modifications (per Apache-2.0 Section 4(b)):
+     - Replaced Android-app and Kotlin Multiplatform-only imports so the
+       Aniyomi source-api compiles and runs on a headless JVM.
+     - Adapted TorrentUtils to describe magnet URIs and parse .torrent files
+       directly without requiring Aniyomi's bundled TorrServer process.
+     - Added file-level origin headers referencing this NOTICE.
+
+3. Mihon & Tachiyomi (Apache-2.0)
+   Upstream: https://github.com/mihonapp/mihon
+             https://github.com/tachiyomiorg/tachiyomi
+   License: Apache License, Version 2.0
+   Usage:
+     - engine/src/main/kotlin/mihon/core/common/extensions/JsonObject.kt
+       provides a JVM stand-in for Mihon's core-common helper expected by
+       extensions.
+     - Manga extension compatibility builds on the Tachiyomi / Mihon source-api
+       specification (provided via Suwayomi-Server at build time).
+
+4. dex2jar (Apache-2.0)
+   Upstream: https://github.com/pxb1988/dex2jar
+   License: Apache License, Version 2.0
+   Usage:
+     Bundled transitively via Suwayomi-Server for one-shot Dalvik .dex to JVM
+     .jar bytecode conversion of installed extension APKs.
+
+================================================================================
+THIRD-PARTY JVM WORKER DEPENDENCIES (packaged in proma-engines-libs.jar)
+================================================================================
+
+- Kotlin, kotlinx.coroutines, kotlinx.serialization (JetBrains) — Apache-2.0
+- OkHttp (Square, Inc.) — Apache-2.0
+- Jsoup (Jonathan Hedley) — MIT
+- OW2 ASM (OW2 Consortium) — BSD-3-Clause
+- Bouncy Castle Crypto APIs (The Legion of the Bouncy Castle Inc.) — MIT
+- NanoHTTPD 2.3.1 (NanoHttpd) — BSD-3-Clause
+- Injekt (uy.kohesive.injekt) — MIT
+- RxJava (ReactiveX) — Apache-2.0
+- Android Open Source Project (android-stubs) — Apache-2.0
+
+================================================================================
+THIRD-PARTY RUST HOST DEPENDENCIES (compiled into proma-engines binary)
+================================================================================
+
+- axum, tokio, tower (Tokio Contributors) — MIT
+- reqwest, rustls — MIT OR Apache-2.0
+- rusqlite (The rusqlite developers) — MIT
+- SQLite (bundled via libsqlite3-sys) — Public Domain
+- serde, serde_json — MIT OR Apache-2.0
+- zip — MIT
+- subtle — BSD-3-Clause
+- base64, url, futures-util — MIT OR Apache-2.0
+
+================================================================================
+EXTERNAL RUNTIME & DISCLAIMER
+================================================================================
+
+- Eclipse Temurin / Adoptium OpenJDK 21 (GPL-2.0 with Classpath Exception):
+  Used externally as the JVM runtime when executing the micro-JVM worker;
+  not modified by or committed into this repository.
+
+- Disclaimer: ProMa-Engines does not bundle, host, or distribute any
+  third-party extension APKs, extension repositories, or media content.

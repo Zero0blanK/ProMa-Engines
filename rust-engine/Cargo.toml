@@ -1,9 +1,10 @@
 [package]
-name = "projektmanga-anime-engine"
+name = "proma-engines"
 version = "0.4.0"
 edition = "2021"
 license = "MPL-2.0"
-description = "Ultra-low-RAM Rust unified Anime (Aniyomi) + Manga (Tachiyomi/Mihon) APK extension engine with ephemeral micro-JVM DEX worker."
+repository = "https://github.com/Zero0blanK/ProMa-Engines"
+description = "ProMa-Engines: Ultra-low-RAM Rust unified Anime (Aniyomi) + Manga (Tachiyomi/Mihon) APK extension engine with ephemeral micro-JVM DEX worker."
 
 [dependencies]
 axum = "0.8"

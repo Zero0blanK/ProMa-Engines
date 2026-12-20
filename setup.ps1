@@ -16,7 +16,7 @@ $settings = Join-Path $upstream 'settings.gradle.kts'
 if (-not (Select-String -Path $settings -Pattern 'anime-engine' -Quiet)) {
   Add-Content -Path $settings -Value @'
 
-// Added by ProjektManga apps/anime-engine/setup.ps1
+// Added by ProMa-Engines setup.ps1
 include(":anime-engine")
 project(":anime-engine").projectDir = file("../engine")
 '@

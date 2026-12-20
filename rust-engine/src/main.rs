@@ -1,4 +1,4 @@
-//! Native Rust unified Anime (Aniyomi) & Manga (Tachiyomi/Mihon) APK extension engine.
+//! ProMa-Engines — Native Rust unified Anime (Aniyomi) & Manga (Tachiyomi/Mihon) APK extension engine.
 //!
 //! Starts in <10 ms using ~5-8 MB Private RAM (0 MB Java at idle), serves all metadata,
 //! repositories, icons, and cached catalog/details directly from SQLite, and spawns a
@@ -26,19 +26,25 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use worker_pool::{resolve_worker_config, DexWorkerPool};
 
+fn env_var(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(legacy).ok().filter(|v| !v.trim().is_empty()))
+}
+
 #[tokio::main]
 async fn main() {
-    let token = std::env::var("ANIME_ENGINE_TOKEN")
-        .ok()
+    let token = env_var("PROMA_ENGINES_TOKEN", "ANIME_ENGINE_TOKEN")
         .filter(|t| t.len() >= 32)
         .unwrap_or_else(|| {
-            eprintln!("ANIME_ENGINE_TOKEN must be set to at least 32 characters");
+            eprintln!("PROMA_ENGINES_TOKEN (or ANIME_ENGINE_TOKEN) must be set to at least 32 characters");
             std::process::exit(1);
         });
 
-    let data_dir = std::env::var("ANIME_ENGINE_DATA")
+    let data_dir = env_var("PROMA_ENGINES_DATA", "ANIME_ENGINE_DATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("anime-engine-data"));
+        .unwrap_or_else(|| PathBuf::from("proma-engines-data"));
     let data_dir = if data_dir.is_absolute() {
         data_dir
     } else {
@@ -47,25 +53,23 @@ async fn main() {
             .join(data_dir)
     };
 
-    let port: u16 = std::env::var("ANIME_ENGINE_PORT")
-        .ok()
+    let port: u16 = env_var("PROMA_ENGINES_PORT", "ANIME_ENGINE_PORT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
-    let request_timeout_ms: u64 = std::env::var("ANIME_ENGINE_REQUEST_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map(|v: u64| v.clamp(5_000, 180_000))
-        .unwrap_or(45_000);
+    let request_timeout_ms: u64 =
+        env_var("PROMA_ENGINES_REQUEST_TIMEOUT_MS", "ANIME_ENGINE_REQUEST_TIMEOUT_MS")
+            .and_then(|v| v.parse().ok())
+            .map(|v: u64| v.clamp(5_000, 180_000))
+            .unwrap_or(45_000);
 
-    let videos_timeout_ms: u64 = std::env::var("ANIME_ENGINE_VIDEOS_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map(|v: u64| v.clamp(10_000, 240_000))
-        .unwrap_or(90_000);
+    let videos_timeout_ms: u64 =
+        env_var("PROMA_ENGINES_VIDEOS_TIMEOUT_MS", "ANIME_ENGINE_VIDEOS_TIMEOUT_MS")
+            .and_then(|v| v.parse().ok())
+            .map(|v: u64| v.clamp(10_000, 240_000))
+            .unwrap_or(90_000);
 
-    let cache_ttl_ms: i64 = std::env::var("ANIME_ENGINE_CACHE_TTL_MS")
-        .ok()
+    let cache_ttl_ms: i64 = env_var("PROMA_ENGINES_CACHE_TTL_MS", "ANIME_ENGINE_CACHE_TTL_MS")
         .and_then(|v| v.parse().ok())
         .map(|v: i64| v.clamp(0, 3_600_000))
         .unwrap_or(300_000);

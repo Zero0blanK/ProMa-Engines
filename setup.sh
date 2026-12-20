@@ -16,7 +16,7 @@ git -C "$upstream" checkout --detach "$commit"
 if ! grep -q 'anime-engine' "$upstream/settings.gradle.kts"; then
   cat >> "$upstream/settings.gradle.kts" <<'KTS'
 
-// Added by projektmanga-anime-engine setup
+// Added by ProMa-Engines setup.sh
 include(":anime-engine")
 project(":anime-engine").projectDir = file("../engine")
 KTS
@@ -24,4 +24,4 @@ fi
 
 # Suwayomi's server module runs the Kotlin compiler out of its default heap.
 printf 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx4g\n' > "$upstream/gradle.properties"
-echo "Ready. Build with: (cd upstream && ./gradlew :anime-engine:shadowJar)"
+echo "Ready. Build with: (cd upstream && ./gradlew :anime-engine:releaseAssets)"

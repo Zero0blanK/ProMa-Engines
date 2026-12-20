@@ -361,16 +361,21 @@ impl DexWorkerPool {
     }
 }
 
+fn env_opt(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(legacy).ok().filter(|v| !v.trim().is_empty()))
+}
+
 pub fn resolve_worker_config(data_dir: PathBuf) -> WorkerConfig {
     let java_bin = resolve_java_bin();
     let (engine_jar, libs_jar) = resolve_worker_jars();
-    let max_heap_mb = std::env::var("ANIME_ENGINE_WORKER_MAX_HEAP_MB")
-        .ok()
+    let max_heap_mb = env_opt("PROMA_ENGINES_WORKER_MAX_HEAP_MB", "ANIME_ENGINE_WORKER_MAX_HEAP_MB")
         .and_then(|v| v.parse::<u64>().ok())
         .map(|m| m.clamp(64, 512))
         .unwrap_or(DEFAULT_MAX_HEAP_MB);
-    let idle_ms = std::env::var("ANIME_ENGINE_WORKER_IDLE_MS")
-        .ok()
+    let idle_ms = env_opt("PROMA_ENGINES_WORKER_IDLE_MS", "ANIME_ENGINE_WORKER_IDLE_MS")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
 
@@ -386,7 +391,7 @@ pub fn resolve_worker_config(data_dir: PathBuf) -> WorkerConfig {
 
 fn resolve_java_bin() -> PathBuf {
     let exe_name = if cfg!(windows) { "java.exe" } else { "java" };
-    if let Ok(explicit) = std::env::var("ANIME_ENGINE_JAVA_BIN") {
+    if let Some(explicit) = env_opt("PROMA_ENGINES_JAVA_BIN", "ANIME_ENGINE_JAVA_BIN") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
             return p;
@@ -402,29 +407,38 @@ fn resolve_java_bin() -> PathBuf {
 }
 
 fn find_jars_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let libs = dir.join("projektmanga-anime-engine-libs.jar");
-    if !libs.is_file() {
-        return None;
+    // Prefer ProMa-Engines branded JARs, with seamless fallback to legacy filenames.
+    for (libs_name, prefix) in [
+        ("proma-engines-libs.jar", "proma-engines-"),
+        ("projektmanga-anime-engine-libs.jar", "projektmanga-anime-engine-"),
+    ] {
+        let libs = dir.join(libs_name);
+        if !libs.is_file() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.starts_with(prefix) && name.ends_with(".jar") && name != libs_name
+            })
+            .collect();
+        candidates.sort();
+        if let Some(engine) = candidates.pop() {
+            return Some((engine, libs));
+        }
     }
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut candidates: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name.starts_with("projektmanga-anime-engine-")
-                && name.ends_with(".jar")
-                && name != "projektmanga-anime-engine-libs.jar"
-        })
-        .collect();
-    candidates.sort();
-    candidates.pop().map(|engine| (engine, libs))
+    None
 }
 
 fn resolve_worker_jars() -> (PathBuf, PathBuf) {
-    if let (Ok(e), Ok(l)) = (
-        std::env::var("ANIME_ENGINE_WORKER_JAR"),
-        std::env::var("ANIME_ENGINE_LIBS_JAR"),
+    if let (Some(e), Some(l)) = (
+        env_opt("PROMA_ENGINES_WORKER_JAR", "ANIME_ENGINE_WORKER_JAR"),
+        env_opt("PROMA_ENGINES_LIBS_JAR", "ANIME_ENGINE_LIBS_JAR"),
     ) {
         return (PathBuf::from(e), PathBuf::from(l));
     }
@@ -449,7 +463,7 @@ fn resolve_worker_jars() -> (PathBuf, PathBuf) {
     }
 
     (
-        PathBuf::from("projektmanga-anime-engine.jar"),
-        PathBuf::from("projektmanga-anime-engine-libs.jar"),
+        PathBuf::from("proma-engines.jar"),
+        PathBuf::from("proma-engines-libs.jar"),
     )
 }
