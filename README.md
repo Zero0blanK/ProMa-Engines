@@ -27,9 +27,9 @@ cargo build --release --workspace
 ```powershell
 .\setup.ps1        # or ./setup.sh on Linux/macOS
 cd upstream
-.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets "-PengineVersion=0.4.0"
+.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets "-PengineVersion=0.4.1"
 # Artifacts in engine/build/release/:
-#   proma-engines-0.4.0.jar
+#   proma-engines-0.4.1.jar
 #   proma-engines-libs.jar
 ```
 
@@ -58,6 +58,10 @@ All `PROMA_ENGINES_*` variables also accept their legacy `ANIME_ENGINE_*` names 
 | `PROMA_ENGINES_JAVA_BIN` | `ANIME_ENGINE_JAVA_BIN` | `JAVA_HOME` / `PATH` | Explicit path to the Java 21 runtime binary |
 | `PROMA_ENGINES_WORKER_JAR` | `ANIME_ENGINE_WORKER_JAR` | auto-discovered | Explicit path to `proma-engines-<version>.jar` |
 | `PROMA_ENGINES_LIBS_JAR` | `ANIME_ENGINE_LIBS_JAR` | auto-discovered | Explicit path to `proma-engines-libs.jar` |
+| `PROMA_ENGINES_SOLVER_PROVIDER` | `ANIME_ENGINE_SOLVER_PROVIDER` | `off` | Optional Cloudflare solver: `off`, `flaresolverr`, or `byparr` |
+| `PROMA_ENGINES_SOLVER_URL` | `ANIME_ENGINE_SOLVER_URL` | *(unset)* | Base HTTP(S) URL for FlareSolverr or Byparr (e.g. `http://127.0.0.1:8191`; trailing `/v1` stripped) |
+| `PROMA_ENGINES_SOLVER_TIMEOUT_SECS` | `ANIME_ENGINE_SOLVER_TIMEOUT_SECS` | `120` | Solver challenge timeout in seconds (`15..300`); automatically extends worker RPC timeouts |
+| `PROMA_ENGINES_SOLVER_AS_FALLBACK` | `ANIME_ENGINE_SOLVER_AS_FALLBACK` | `true` | Return solver HTML response when no `cf_clearance` cookie is issued (recommended for Byparr) |
 
 Once bound, stdout prints `ANIME_ENGINE_LISTENING port=<n> version=<v>`. Every HTTP request requires `Authorization: Bearer <token>`.
 
@@ -65,6 +69,7 @@ Once bound, stdout prints `ANIME_ENGINE_LISTENING port=<n> version=<v>`. Every H
 
 ### Core & Anime (Aniyomi)
 - `GET /health`
+- `GET /config/solver`, `PUT /config/solver` (hot-updates FlareSolverr / Byparr config and recycles the ephemeral micro-JVM worker)
 - `GET /extensions`, `POST /extensions`, `DELETE /extensions/{pkg}`, `GET /extensions/{pkg}/icon`
 - `GET /sources/{id}/popular`, `/latest`, `/filters`, `/search`, `/preferences`
 - `POST /sources/{id}/search`, `/preferences`, `/details`, `/episodes`, `/seasons`, `/related`, `/resolve-url`, `/videos`
@@ -104,6 +109,7 @@ ProMa-Engines stands on the shoulders of the Tachiyomi, Mihon, Aniyomi, and Suwa
 | [RxJava](https://github.com/ReactiveX/RxJava) | Reactive `Observable` API expected by legacy extensions | Apache-2.0 |
 | [Android Open Source Project (android-stubs)](https://source.android.com/) | Android SDK stub definitions | Apache-2.0 |
 | [Eclipse Temurin (Adoptium OpenJDK 21)](https://adoptium.net/) | External JDK 21 runtime used to execute the worker | GPL-2.0-with-classpath-exception |
+| [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) / [Byparr](https://github.com/ThePhaseless/Byparr) | Optional user-configured external `/v1` Cloudflare challenge solvers (not bundled) | MIT |
 
 ### Rust Host Crates
 

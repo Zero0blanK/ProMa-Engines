@@ -17,11 +17,72 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, RwLock};
+use url::Url;
 
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_HEAP_MB: u64 = 128;
 const WORKER_READY_TIMEOUT_SECS: u64 = 45;
+pub const DEFAULT_SOLVER_TIMEOUT_SECS: u64 = 120;
+
+/// FlareSolverr / Byparr compatible HTTP solver configuration forwarded to the micro-JVM worker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SolverConfig {
+    /// `"off"` | `"flaresolverr"` | `"byparr"`
+    pub provider: String,
+    /// Base URL without trailing `/v1` or `/` (e.g., `http://127.0.0.1:8191`).
+    pub url: Option<String>,
+    /// Solver request timeout in seconds (15..=300).
+    pub timeout_secs: u64,
+    /// When true, falls back to the solver's HTML response if no `cf_clearance` cookie is returned
+    /// (recommended for Byparr, whose browser fingerprint often passes challenges passively).
+    pub as_response_fallback: bool,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        Self {
+            provider: "off".to_string(),
+            url: None,
+            timeout_secs: DEFAULT_SOLVER_TIMEOUT_SECS,
+            as_response_fallback: true,
+        }
+    }
+}
+
+impl SolverConfig {
+    pub fn is_active(&self) -> bool {
+        self.provider != "off" && self.url.as_deref().is_some_and(|u| !u.is_empty())
+    }
+}
+
+/// Validates and normalizes a FlareSolverr/Byparr base URL:
+/// - Requires `http://` or `https://` with a host
+/// - Rejects embedded credentials (`user:pass@host`)
+/// - Strips trailing slashes and trailing `/v1` (Suwayomi appends `/v1` internally)
+pub fn normalize_solver_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Solver URL cannot be empty".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "Solver URL must be a valid http:// or https:// URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Solver URL must use http:// or https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Solver URL must include a host".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Solver URL must not contain embedded credentials".to_string());
+    }
+    let mut normalized = trimmed.trim_end_matches('/').to_string();
+    if normalized.len() >= 3 && normalized[normalized.len() - 3..].eq_ignore_ascii_case("/v1") {
+        normalized.truncate(normalized.len() - 3);
+        normalized = normalized.trim_end_matches('/').to_string();
+    }
+    Ok(normalized)
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -31,6 +92,7 @@ pub struct WorkerConfig {
     pub libs_jar: PathBuf,
     pub max_heap_mb: u64,
     pub idle_timeout: Duration,
+    pub initial_solver: SolverConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -94,14 +156,17 @@ impl LiveWorker {
 #[derive(Clone)]
 pub struct DexWorkerPool {
     config: Arc<WorkerConfig>,
+    solver: Arc<RwLock<SolverConfig>>,
     live: Arc<Mutex<Option<Arc<LiveWorker>>>>,
     spawn_lock: Arc<Mutex<()>>,
 }
 
 impl DexWorkerPool {
     pub fn new(config: WorkerConfig) -> Self {
+        let initial_solver = config.initial_solver.clone();
         let pool = Self {
             config: Arc::new(config),
+            solver: Arc::new(RwLock::new(initial_solver)),
             live: Arc::new(Mutex::new(None)),
             spawn_lock: Arc::new(Mutex::new(())),
         };
@@ -145,6 +210,36 @@ impl DexWorkerPool {
 
     pub fn is_worker_configured(&self) -> bool {
         self.config.engine_jar.is_file() && self.config.libs_jar.is_file()
+    }
+
+    pub async fn solver_config(&self) -> SolverConfig {
+        self.solver.read().await.clone()
+    }
+
+    /// Updates the active solver configuration and recycles any live micro-JVM worker so the
+    /// next extension call immediately starts with the new FlareSolverr/Byparr properties.
+    pub async fn set_solver_config(&self, next: SolverConfig) -> SolverConfig {
+        let changed = {
+            let mut guard = self.solver.write().await;
+            let diff = *guard != next;
+            *guard = next.clone();
+            diff
+        };
+        if changed {
+            self.shutdown().await;
+        }
+        next
+    }
+
+    /// Extends worker RPC timeouts when a Cloudflare solver is active so FlareSolverr/Byparr
+    /// can finish solving without the Rust host prematurely timing out.
+    pub async fn effective_timeout(&self, base: Duration) -> Duration {
+        let s = self.solver.read().await;
+        if s.is_active() {
+            base.max(Duration::from_secs(s.timeout_secs.saturating_add(15)))
+        } else {
+            base
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -237,6 +332,7 @@ impl DexWorkerPool {
             self.config.libs_jar.display()
         );
 
+        let solver_snapshot = self.solver.read().await.clone();
         let mut cmd = Command::new(&self.config.java_bin);
         cmd.arg(format!("-Xmx{}m", self.config.max_heap_mb))
             .arg("-Xms16m")
@@ -249,11 +345,34 @@ impl DexWorkerPool {
             .arg("-cp")
             .arg(&classpath)
             .arg("engine.WorkerMainKt")
+            .env("PROMA_ENGINES_DATA", &self.config.data_dir)
             .env("ANIME_ENGINE_DATA", &self.config.data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+
+        if solver_snapshot.is_active() {
+            if let Some(ref url) = solver_snapshot.url {
+                cmd.env("PROMA_ENGINES_SOLVER_PROVIDER", &solver_snapshot.provider)
+                    .env("PROMA_ENGINES_SOLVER_URL", url)
+                    .env(
+                        "PROMA_ENGINES_SOLVER_TIMEOUT_SECS",
+                        solver_snapshot.timeout_secs.to_string(),
+                    )
+                    .env(
+                        "PROMA_ENGINES_SOLVER_AS_FALLBACK",
+                        if solver_snapshot.as_response_fallback {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    );
+            }
+        } else {
+            cmd.env_remove("PROMA_ENGINES_SOLVER_URL")
+                .env("PROMA_ENGINES_SOLVER_PROVIDER", "off");
+        }
 
         #[cfg(windows)]
         {
@@ -379,6 +498,8 @@ pub fn resolve_worker_config(data_dir: PathBuf) -> WorkerConfig {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
 
+    let initial_solver = resolve_initial_solver();
+
     WorkerConfig {
         data_dir,
         java_bin,
@@ -386,6 +507,43 @@ pub fn resolve_worker_config(data_dir: PathBuf) -> WorkerConfig {
         libs_jar,
         max_heap_mb,
         idle_timeout: Duration::from_millis(idle_ms),
+        initial_solver,
+    }
+}
+
+fn resolve_initial_solver() -> SolverConfig {
+    let raw_provider = env_opt("PROMA_ENGINES_SOLVER_PROVIDER", "ANIME_ENGINE_SOLVER_PROVIDER")
+        .unwrap_or_else(|| "off".to_string())
+        .to_ascii_lowercase();
+    let url = env_opt("PROMA_ENGINES_SOLVER_URL", "ANIME_ENGINE_SOLVER_URL")
+        .and_then(|u| normalize_solver_url(&u).ok());
+    let provider = match raw_provider.as_str() {
+        "flaresolverr" | "byparr" if url.is_some() => raw_provider,
+        _ if url.is_some() => "flaresolverr".to_string(),
+        _ => "off".to_string(),
+    };
+    let timeout_secs = env_opt(
+        "PROMA_ENGINES_SOLVER_TIMEOUT_SECS",
+        "ANIME_ENGINE_SOLVER_TIMEOUT_SECS",
+    )
+    .and_then(|v| v.parse::<u64>().ok())
+    .map(|s| s.clamp(15, 300))
+    .unwrap_or(DEFAULT_SOLVER_TIMEOUT_SECS);
+    let as_response_fallback = env_opt(
+        "PROMA_ENGINES_SOLVER_AS_FALLBACK",
+        "ANIME_ENGINE_SOLVER_AS_FALLBACK",
+    )
+    .map(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower != "false" && lower != "0"
+    })
+    .unwrap_or(true);
+
+    SolverConfig {
+        provider,
+        url,
+        timeout_secs,
+        as_response_fallback,
     }
 }
 

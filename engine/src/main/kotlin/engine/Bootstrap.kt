@@ -63,6 +63,49 @@ fun ensureCryptoProvider() {
     }
 }
 
+private fun normalizeSolverUrl(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+        return null
+    }
+    var base = trimmed.trimEnd('/')
+    if (base.endsWith("/v1", ignoreCase = true)) {
+        base = base.dropLast(3).trimEnd('/')
+    }
+    return base.ifEmpty { null }
+}
+
+private fun configureSolverProperties() {
+    val url = normalizeSolverUrl(System.getenv("PROMA_ENGINES_SOLVER_URL"))
+    if (url != null) {
+        val timeoutSecs =
+            System.getenv("PROMA_ENGINES_SOLVER_TIMEOUT_SECS")
+                ?.trim()
+                ?.toIntOrNull()
+                ?.coerceIn(15, 300)
+                ?: 120
+        val asFallback =
+            System.getenv("PROMA_ENGINES_SOLVER_AS_FALLBACK")
+                ?.trim()
+                ?.lowercase()
+                ?.let { it != "false" && it != "0" }
+                ?: true
+        val sessionName =
+            System.getenv("PROMA_ENGINES_SOLVER_SESSION_NAME")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "proma-engines"
+        System.setProperty("$CONFIG_PREFIX.server.flareSolverrEnabled", "true")
+        System.setProperty("$CONFIG_PREFIX.server.flareSolverrUrl", url)
+        System.setProperty("$CONFIG_PREFIX.server.flareSolverrTimeout", timeoutSecs.toString())
+        System.setProperty("$CONFIG_PREFIX.server.flareSolverrSessionName", sessionName)
+        System.setProperty("$CONFIG_PREFIX.server.flareSolverrAsResponseFallback", asFallback.toString())
+    } else {
+        System.setProperty("$CONFIG_PREFIX.server.flareSolverrEnabled", "false")
+    }
+}
+
 /**
  * Suwayomi's own start-up (as in its ApplicationTest), minus its database and web server:
  * Android's main Looper, BouncyCastle crypto provider, Android compatibility layer, config,
@@ -73,6 +116,7 @@ fun bootstrapSuwayomi(dataDir: Path) {
     ensureMainLooper()
     ensureCryptoProvider()
     System.setProperty("$CONFIG_PREFIX.server.rootDir", (dataDir / "suwayomi").absolutePathString())
+    configureSolverProperties()
     SettingsRegistry.clear()
     ConfigTypeRegistration.registerCustomTypes()
     GlobalConfigManager.registerModule(ServerConfig.register { GlobalConfigManager.config })

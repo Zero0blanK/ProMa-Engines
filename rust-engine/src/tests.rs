@@ -2,7 +2,7 @@ use crate::api::{build_router, ApiConfig, AppState};
 use crate::apk::{detect_image_content_type, extract_apk_icon, validate_package_name};
 use crate::ssrf::{build_no_redirect_client, validate_https_url};
 use crate::store::{EngineStore, ExtensionRecord, SourceRecord};
-use crate::worker_pool::{DexWorkerPool, WorkerConfig};
+use crate::worker_pool::{normalize_solver_url, DexWorkerPool, SolverConfig, WorkerConfig};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
@@ -33,6 +33,7 @@ fn make_test_state(dir: PathBuf, token: &str) -> AppState {
         libs_jar: PathBuf::from("nonexistent-libs.jar"),
         max_heap_mb: 128,
         idle_timeout: Duration::from_secs(60),
+        initial_solver: SolverConfig::default(),
     });
     AppState {
         config: Arc::new(ApiConfig {
@@ -262,6 +263,102 @@ async fn bearer_auth_health_and_zero_jvm_sqlite_endpoints() {
         .await
         .unwrap();
     assert_eq!(add_repo.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn solver_config_normalizes_urls_and_updates_effective_timeout() {
+    assert_eq!(
+        normalize_solver_url("http://127.0.0.1:8191/v1/").unwrap(),
+        "http://127.0.0.1:8191"
+    );
+    assert_eq!(
+        normalize_solver_url("https://byparr.local:8191/V1").unwrap(),
+        "https://byparr.local:8191"
+    );
+    assert!(normalize_solver_url("file:///etc/passwd").is_err());
+    assert!(normalize_solver_url("http://user:pass@127.0.0.1:8191").is_err());
+
+    let dir = temp_data_dir("solver");
+    let token = "test-secret-token-with-at-least-32-characters";
+    let state = make_test_state(dir.clone(), token);
+    let worker_ref = state.worker.clone();
+    let app = build_router(state);
+
+    // Base timeout when solver is off
+    assert_eq!(
+        worker_ref.effective_timeout(Duration::from_secs(45)).await,
+        Duration::from_secs(45)
+    );
+
+    // Enable Byparr with trailing /v1 -> normalized cleanly & extends timeout
+    let put_byparr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/config/solver")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"provider":"byparr","url":"http://127.0.0.1:8191/v1/","timeoutSecs":120,"asResponseFallback":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_byparr.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(put_byparr.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["provider"], "byparr");
+    assert_eq!(body["url"], "http://127.0.0.1:8191");
+    assert_eq!(body["timeoutSecs"], 120);
+    assert_eq!(body["asResponseFallback"], true);
+    assert_eq!(
+        worker_ref.effective_timeout(Duration::from_secs(45)).await,
+        Duration::from_secs(135)
+    );
+
+    // Invalid provider -> 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/config/solver")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"provider":"invalid","url":"http://127.0.0.1:8191"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Switch back to off -> clears URL and restores base timeout
+    let off = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/config/solver")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"provider":"off"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off.status(), StatusCode::OK);
+    assert_eq!(
+        worker_ref.effective_timeout(Duration::from_secs(45)).await,
+        Duration::from_secs(45)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,7 +6,9 @@
 use crate::apk::{detect_image_content_type, extract_apk_icon, validate_package_name, write_atomically};
 use crate::ssrf::{download_apk_safely, fetch_https_json, require_public_host, validate_https_url};
 use crate::store::{EngineStore, ExtensionRecord, SourceRecord};
-use crate::worker_pool::{DexWorkerPool, WorkerCallError};
+use crate::worker_pool::{
+    normalize_solver_url, DexWorkerPool, SolverConfig, WorkerCallError, DEFAULT_SOLVER_TIMEOUT_SECS,
+};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
@@ -43,6 +45,7 @@ pub const ENGINE_CAPABILITIES: &[&str] = &[
     "manga",
     "mangaRepos",
     "rustHost",
+    "solver",
 ];
 
 #[derive(Clone)]
@@ -186,6 +189,7 @@ async fn health(State(state): State<AppState>) -> Response {
     let anime_sources: usize = anime.iter().map(|(_, s)| s.len()).sum();
     let manga_sources: usize = manga.iter().map(|(_, s)| s.len()).sum();
     let worker_alive = state.worker.is_worker_alive().await;
+    let solver = state.worker.solver_config().await;
 
     json_ok(json!({
         "ok": true,
@@ -198,9 +202,93 @@ async fn health(State(state): State<AppState>) -> Response {
         "mangaSources": manga_sources,
         "workerAlive": worker_alive,
         "workerConfigured": state.worker.is_worker_configured(),
+        "solver": {
+            "provider": solver.provider,
+            "enabled": solver.is_active(),
+            "timeoutSecs": solver.timeout_secs,
+            "asResponseFallback": solver.as_response_fallback,
+        },
         "failedExtensions": {},
         "capabilities": ENGINE_CAPABILITIES,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSolverBody {
+    provider: Option<String>,
+    url: Option<String>,
+    timeout_secs: Option<u64>,
+    as_response_fallback: Option<bool>,
+}
+
+async fn get_solver_config(State(state): State<AppState>) -> Response {
+    let cfg = state.worker.solver_config().await;
+    json_ok(json!(cfg))
+}
+
+async fn update_solver_config(
+    State(state): State<AppState>,
+    Json(body): Json<UpdateSolverBody>,
+) -> Response {
+    let current = state.worker.solver_config().await;
+    let provider = body
+        .provider
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| current.provider.clone());
+    if !matches!(provider.as_str(), "off" | "flaresolverr" | "byparr") {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Solver provider must be 'off', 'flaresolverr', or 'byparr'",
+        );
+    }
+
+    let url = if provider == "off" {
+        None
+    } else if let Some(raw_url) = body.url.as_deref() {
+        if raw_url.trim().is_empty() {
+            None
+        } else {
+            match normalize_solver_url(raw_url) {
+                Ok(clean) => Some(clean),
+                Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+    } else {
+        current.url.clone()
+    };
+
+    if provider != "off" && url.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "A valid http:// or https:// solver URL is required when solver is enabled",
+        );
+    }
+
+    let timeout_secs = body
+        .timeout_secs
+        .unwrap_or(if current.timeout_secs > 0 {
+            current.timeout_secs
+        } else {
+            DEFAULT_SOLVER_TIMEOUT_SECS
+        })
+        .clamp(15, 300);
+
+    let as_response_fallback = body
+        .as_response_fallback
+        .unwrap_or(current.as_response_fallback);
+
+    let updated = state
+        .worker
+        .set_solver_config(SolverConfig {
+            provider,
+            url,
+            timeout_secs,
+            as_response_fallback,
+        })
+        .await;
+    json_ok(json!(updated))
 }
 
 // ─── Shared Extension Install / List / Remove / Icon ─────────────────────────
@@ -456,6 +544,7 @@ async fn dispatch_source_call(
         }
     }
 
+    let effective_timeout = state.worker.effective_timeout(timeout).await;
     let jar_path = state.store.jar_path(kind, &source.pkg);
     let mut params = extra.as_object().cloned().unwrap_or_default();
     params.insert("pkg".to_string(), json!(source.pkg));
@@ -463,10 +552,10 @@ async fn dispatch_source_call(
     params.insert("jarPath".to_string(), json!(jar_path.to_string_lossy()));
     params.insert("sourceId".to_string(), json!(source.id.parse::<i64>().unwrap_or(0)));
     params.insert("action".to_string(), json!(action));
-    params.insert("timeoutMs".to_string(), json!(timeout.as_millis() as u64));
+    params.insert("timeoutMs".to_string(), json!(effective_timeout.as_millis() as u64));
 
     let op = if kind == "manga" { "manga_call" } else { "anime_call" };
-    match state.worker.call(op, Value::Object(params), timeout).await {
+    match state.worker.call(op, Value::Object(params), effective_timeout).await {
         Ok(val) => {
             if let Some(ck) = cache_key {
                 state.store.cache_put(kind, source_id, &ck, &val);
@@ -1091,6 +1180,10 @@ async fn manga_image(
         }
     }
 
+    let effective_timeout = state
+        .worker
+        .effective_timeout(state.config.request_timeout)
+        .await;
     let jar_path = state.store.jar_path("manga", &source.pkg);
     match state
         .worker
@@ -1104,9 +1197,9 @@ async fn manga_image(
                 "action": "image_bytes",
                 "url": page_url,
                 "imageUrl": image_url,
-                "timeoutMs": state.config.request_timeout.as_millis() as u64,
+                "timeoutMs": effective_timeout.as_millis() as u64,
             }),
-            state.config.request_timeout,
+            effective_timeout,
         )
         .await
     {
@@ -1144,6 +1237,7 @@ async fn not_found() -> Response {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/config/solver", get(get_solver_config).put(update_solver_config))
         // ── Anime (Aniyomi) 100% drop-in API ──
         .route("/extensions", get(anime_list_extensions).post(anime_install_extension))
         .route("/extensions/{pkg}", delete(anime_remove_extension))
