@@ -27,9 +27,9 @@ cargo build --release --workspace
 ```powershell
 .\setup.ps1        # or ./setup.sh on Linux/macOS
 cd upstream
-.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets "-PengineVersion=0.4.1"
+.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets "-PengineVersion=0.4.2"
 # Artifacts in engine/build/release/:
-#   proma-engines-0.4.1.jar
+#   proma-engines-0.4.2.jar
 #   proma-engines-libs.jar
 ```
 

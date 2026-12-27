@@ -821,11 +821,12 @@ dependencies = [
 
 [[package]]
 name = "proma-engines"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "getrandom 0.4.4",
  "reqwest",
  "rusqlite",
  "serde",

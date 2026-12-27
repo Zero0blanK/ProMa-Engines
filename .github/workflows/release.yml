@@ -36,22 +36,42 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            target: ""
             asset: proma-engines-windows-x86_64.exe
             bin: target/release/proma-engines.exe
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
             asset: proma-engines-linux-x86_64
-            bin: target/release/proma-engines
+            bin: target/x86_64-unknown-linux-musl/release/proma-engines
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: proma-engines-linux-aarch64
+            bin: target/aarch64-unknown-linux-musl/release/proma-engines
           - os: macos-latest
+            target: ""
             asset: proma-engines-macos-aarch64
             bin: target/release/proma-engines
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl toolchain on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Test Rust engine
         run: cargo test --workspace
       - name: Build release Rust engine binary
-        run: cargo build --release --workspace
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+            export CC_aarch64_unknown_linux_musl=musl-gcc
+            cargo build --release --workspace --target "${{ matrix.target }}"
+          else
+            cargo build --release --workspace
+          fi
       - name: Stage release binary
         shell: bash
         run: |

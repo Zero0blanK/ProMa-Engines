@@ -16,6 +16,14 @@ import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.ResolvableAnimeSource
 import eu.kanade.tachiyomi.animesource.online.UriType
+import eu.kanade.tachiyomi.source.CatalogueSource
+import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -346,6 +354,94 @@ class ApiTest {
         assertEquals(null, ResponseCache(ttlMs = 0).apply { put("1|a", "x") }.get("1|a"))
     }
 
+    private class FakeMangaSelect : Filter.Select<String>("Status", arrayOf("Any", "Ongoing", "Completed"), 0)
+
+    private class FakeMangaSource : CatalogueSource {
+        override val id: Long = 9090L
+        override val name: String = "DemoManga"
+        override val lang: String = "en"
+        override val supportsLatest: Boolean = true
+
+        var lastQuery: String = ""
+        var lastStatusIdx: Int = -1
+
+        override fun getFilterList(): FilterList = FilterList(FakeMangaSelect())
+
+        @Deprecated("Deprecated in interface")
+        override fun fetchPopularManga(page: Int): Observable<MangasPage> = throw UnsupportedOperationException()
+
+        @Deprecated("Deprecated in interface")
+        override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> =
+            throw UnsupportedOperationException()
+
+        @Deprecated("Deprecated in interface")
+        override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = throw UnsupportedOperationException()
+
+        override suspend fun getPopularManga(page: Int): MangasPage =
+            MangasPage(
+                listOf(
+                    SManga.create().apply {
+                        url = "/manga/1"
+                        title = "Demo Manga"
+                        thumbnail_url = "https://img.example/cover.jpg"
+                    },
+                ),
+                hasNextPage = false,
+            )
+
+        override suspend fun getLatestUpdates(page: Int): MangasPage = getPopularManga(page)
+
+        override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
+            lastQuery = query
+            lastStatusIdx = (filters.firstOrNull() as? FakeMangaSelect)?.state ?: -1
+            return getPopularManga(page)
+        }
+
+        override suspend fun getMangaUpdate(
+            manga: SManga,
+            chapters: List<SChapter>,
+            fetchDetails: Boolean,
+            fetchChapters: Boolean,
+        ): SMangaUpdate {
+            val updated =
+                SManga.create().apply {
+                    url = manga.url
+                    title = manga.title.ifBlank { "Demo Manga" }
+                    description = "Manga synopsis"
+                    author = "Author A"
+                    genre = "Action, Adventure"
+                    status = SManga.ONGOING
+                }
+            val list =
+                listOf(
+                    SChapter.create().apply {
+                        url = "/manga/1/ch-1"
+                        name = "Chapter 1"
+                        chapter_number = 1f
+                        date_upload = 1_700_000_000_000L
+                    },
+                )
+            return SMangaUpdate(updated, list)
+        }
+
+        override suspend fun getPageList(chapter: SChapter): List<Page> =
+            listOf(Page(0, "/manga/1/ch-1/p0", "https://cdn.example/p0.jpg"))
+    }
+
+    private class FakeMangaStore(val source: FakeMangaSource) : MangaExtensionStore {
+        private val ext = InstalledExtension("eu.kanade.tachiyomi.extension.en.demo", "DemoManga", "1.4.0", "1.4", "eu.kanade.demo.Manga", false)
+        private val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+
+        override fun list() = listOf(ext to listOf<CatalogueSource>(source))
+        override fun source(id: Long) = if (id == source.id) source else null
+        override fun packageOf(sourceId: Long) = if (sourceId == source.id) ext.pkg else null
+        override fun install(apkUrl: String, expectedPkg: String) = ext
+        override fun remove(pkg: String) = Unit
+        override fun reload(pkg: String) = listOf<CatalogueSource>(source)
+        override fun icon(pkg: String) = if (pkg == ext.pkg) ExtensionIcon(png, "image/png") else null
+        override fun hasIcon(pkg: String) = pkg == ext.pkg
+    }
+
     @Test
     fun `returns 502 json instead of dropping socket when an extension triggers StackOverflowError`() =
         withServer { baseUrl, source ->
@@ -354,4 +450,63 @@ class ApiTest {
             assertEquals(502, resp.statusCode())
             assertTrue(resp.body().contains("StackOverflowError"))
         }
+
+    @Test
+    fun `serves unified manga endpoints in JVM fallback mode`() {
+        val animeSource = FakeSource()
+        val animeStore = FakeStore(animeSource)
+        val mangaSource = FakeMangaSource()
+        val mangaStore = FakeMangaStore(mangaSource)
+        val server = Api(animeStore, token, mangaExtensions = mangaStore).start(0)
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val healthResp = request(baseUrl, "GET", "/health")
+            assertEquals(200, healthResp.statusCode())
+            val health = json.parseToJsonElement(healthResp.body()).jsonObject
+            assertEquals("1", health["mangaExtensions"]?.jsonPrimitive?.content)
+            assertEquals("1", health["mangaSources"]?.jsonPrimitive?.content)
+
+            val extsResp = request(baseUrl, "GET", "/manga/extensions")
+            assertEquals(200, extsResp.statusCode())
+            assertTrue(extsResp.body().contains("eu.kanade.tachiyomi.extension.en.demo"))
+
+            val sourcesResp = request(baseUrl, "GET", "/manga/sources")
+            assertEquals(200, sourcesResp.statusCode())
+            assertTrue(sourcesResp.body().contains("\"id\":\"9090\""))
+
+            val popularResp = request(baseUrl, "GET", "/manga/sources/9090/popular?page=1")
+            assertEquals(200, popularResp.statusCode())
+            assertTrue(popularResp.body().contains("Demo Manga"))
+
+            val searchResp =
+                request(
+                    baseUrl,
+                    "POST",
+                    "/manga/sources/9090/search?page=1",
+                    body = """{"query":"hero","filters":[{"position":0,"selectState":1}]}""",
+                )
+            assertEquals(200, searchResp.statusCode())
+            assertEquals("hero", mangaSource.lastQuery)
+            assertEquals(1, mangaSource.lastStatusIdx)
+
+            val detailsResp = request(baseUrl, "POST", "/manga/sources/9090/details", body = """{"url":"/manga/1","title":"Demo Manga"}""")
+            assertEquals(200, detailsResp.statusCode())
+            assertTrue(detailsResp.body().contains("Manga synopsis"))
+
+            val chaptersResp = request(baseUrl, "POST", "/manga/sources/9090/chapters", body = """{"url":"/manga/1"}""")
+            assertEquals(200, chaptersResp.statusCode())
+            assertTrue(chaptersResp.body().contains("Chapter 1"))
+
+            val pagesResp = request(baseUrl, "POST", "/manga/sources/9090/pages", body = """{"url":"/manga/1/ch-1","name":"Chapter 1"}""")
+            assertEquals(200, pagesResp.statusCode())
+            assertTrue(pagesResp.body().contains("https://cdn.example/p0.jpg"))
+
+            val iconResp = request(baseUrl, "GET", "/manga/extensions/eu.kanade.tachiyomi.extension.en.demo/icon")
+            assertEquals(200, iconResp.statusCode())
+            assertEquals("image/png", iconResp.headers().firstValue("Content-Type").orElse(""))
+        } finally {
+            server.stop(0)
+            animeStore.localServers.stopAll()
+        }
+    }
 }

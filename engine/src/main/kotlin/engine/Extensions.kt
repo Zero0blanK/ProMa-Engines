@@ -144,7 +144,7 @@ class Extensions(
             val backupJar = dir / "$expectedPkg.jar.bak"
             val previous = installed[expectedPkg]
             try {
-                download(initialUri, apk)
+                downloadApk(http, initialUri, apk)
                 val info = PackageTools.getPackageInfo(apk)
                 val meta = info.applicationInfo.metaData
                 if (info.packageName != expectedPkg) {
@@ -318,55 +318,56 @@ class Extensions(
             else -> throw ExtensionError("$className is not an anime source")
         }.filterIsInstance<AnimeCatalogueSource>()
 
-    private fun download(
-        initialUri: URI,
-        target: Path,
-    ) {
-        var currentUri = initialUri
-        for (hop in 0..MAX_REDIRECTS) {
-            requirePublicHost(currentUri)
-            val request =
-                HttpRequest
-                    .newBuilder(currentUri)
-                    .timeout(Duration.ofMinutes(2))
-                    .header("User-Agent", "projektmanga-anime-engine/$ENGINE_VERSION")
-                    .GET()
-                    .build()
-            val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
-            val code = response.statusCode()
-            if (code in setOf(301, 302, 303, 307, 308)) {
-                response.body().close()
-                val location =
-                    response.headers().firstValue("Location").orElse(null)
-                        ?: throw ExtensionError("Redirect response $code missing Location header")
-                val nextUri = runCatching { currentUri.resolve(location) }.getOrNull()
-                    ?: throw ExtensionError("Invalid redirect URI")
-                currentUri = validateApkUri(nextUri.toString())
-                continue
-            }
-            if (code != 200) {
-                response.body().close()
-                throw ExtensionError("The APK download answered $code")
-            }
-            val declaredLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
-            if (declaredLength > MAX_APK_BYTES) {
-                response.body().close()
-                throw ExtensionError("The APK is larger than 50 MB")
-            }
-            response.body().use { input ->
-                streamWithLimit(input, target, MAX_APK_BYTES)
-            }
-            return
-        }
-        throw ExtensionError("Too many redirects while downloading APK")
-    }
-
     private fun cleanupTempFiles() {
         runCatching {
             for (tmp in dir.listDirectoryEntries("*.tmp")) tmp.deleteIfExists()
             for (bak in dir.listDirectoryEntries("*.bak")) bak.deleteIfExists()
         }
     }
+}
+
+internal fun downloadApk(
+    http: HttpClient,
+    initialUri: URI,
+    target: Path,
+) {
+    var currentUri = initialUri
+    for (hop in 0..MAX_REDIRECTS) {
+        requirePublicHost(currentUri)
+        val request =
+            HttpRequest
+                .newBuilder(currentUri)
+                .timeout(Duration.ofMinutes(2))
+                .header("User-Agent", "projektmanga-anime-engine/$ENGINE_VERSION")
+                .GET()
+                .build()
+        val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+        val code = response.statusCode()
+        if (code in setOf(301, 302, 303, 307, 308)) {
+            response.body().close()
+            val location =
+                response.headers().firstValue("Location").orElse(null)
+                    ?: throw ExtensionError("Redirect response $code missing Location header")
+            val nextUri = runCatching { currentUri.resolve(location) }.getOrNull()
+                ?: throw ExtensionError("Invalid redirect URI")
+            currentUri = validateApkUri(nextUri.toString())
+            continue
+        }
+        if (code != 200) {
+            response.body().close()
+            throw ExtensionError("The APK download answered $code")
+        }
+        val declaredLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
+        if (declaredLength > MAX_APK_BYTES) {
+            response.body().close()
+            throw ExtensionError("The APK is larger than 50 MB")
+        }
+        response.body().use { input ->
+            streamWithLimit(input, target, MAX_APK_BYTES)
+        }
+        return
+    }
+    throw ExtensionError("Too many redirects while downloading APK")
 }
 
 internal fun validatePackageName(pkg: String) {
@@ -437,7 +438,7 @@ internal fun streamWithLimit(
     if (total == 0L) throw ExtensionError("The downloaded APK was empty")
 }
 
-private fun writeAtomically(
+internal fun writeAtomically(
     target: Path,
     bytes: ByteArray,
 ) {
@@ -450,7 +451,7 @@ private fun writeAtomically(
     }
 }
 
-private fun extractApkIcon(apk: Path): ByteArray? =
+internal fun extractApkIcon(apk: Path): ByteArray? =
     runCatching {
         ApkFile(apk.toFile()).use { parsed ->
             parsed.allIcons

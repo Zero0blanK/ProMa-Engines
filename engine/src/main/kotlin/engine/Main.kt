@@ -15,21 +15,28 @@ import kotlin.io.path.div
  *   ANIME_ENGINE_CACHE_TTL_MS       reuse popular/latest/details answers this long (default 300000, 0 = off)
  * Prints `ANIME_ENGINE_LISTENING port=<n> version=<v>` once ready, for the app to read.
  */
+private fun envPair(primary: String, legacy: String): String? =
+    System.getenv(primary)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(legacy)?.takeIf { it.isNotBlank() }
+
 fun main() {
     val token =
-        System.getenv("ANIME_ENGINE_TOKEN")?.takeIf { it.length >= 32 }
-            ?: error("ANIME_ENGINE_TOKEN must be set to at least 32 characters")
-    val data = Path.of(System.getenv("ANIME_ENGINE_DATA") ?: "anime-engine-data").toAbsolutePath()
+        envPair("PROMA_ENGINES_TOKEN", "ANIME_ENGINE_TOKEN")?.takeIf { it.length >= 32 }
+            ?: error("PROMA_ENGINES_TOKEN (or ANIME_ENGINE_TOKEN) must be set to at least 32 characters")
+    val data = Path.of(envPair("PROMA_ENGINES_DATA", "ANIME_ENGINE_DATA") ?: "proma-engines-data").toAbsolutePath()
     bootstrapSuwayomi(data)
     val extensions = Extensions(data / "extensions").also { it.loadAll() }
-    val server = Api(extensions, token).start(System.getenv("ANIME_ENGINE_PORT")?.toIntOrNull() ?: 0)
+    val mangaExtensions = MangaExtensions(data / "manga-extensions").also { it.loadAll() }
+    val port = envPair("PROMA_ENGINES_PORT", "ANIME_ENGINE_PORT")?.toIntOrNull() ?: 0
+    val server = Api(extensions, token, mangaExtensions = mangaExtensions).start(port)
     Runtime.getRuntime().addShutdownHook(
         Thread(
             {
                 runCatching { server.stop(2) }
                 runCatching { extensions.closeAll() }
+                runCatching { mangaExtensions.closeAll() }
             },
-            "anime-engine-shutdown",
+            "proma-engines-shutdown",
         ),
     )
     println("ANIME_ENGINE_LISTENING port=${server.address.port} version=$ENGINE_VERSION")

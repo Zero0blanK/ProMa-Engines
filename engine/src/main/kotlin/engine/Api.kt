@@ -13,6 +13,10 @@ import eu.kanade.tachiyomi.animesource.model.TimeStamp
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.animesource.online.ResolvableAnimeSource
 import eu.kanade.tachiyomi.animesource.online.UriType
+import eu.kanade.tachiyomi.source.CatalogueSource
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -131,12 +135,31 @@ data class ResolvedUrlDto(
 )
 
 @Serializable
+data class MangaExtensionDto(
+    val pkg: String,
+    val name: String,
+    val version: String,
+    val lib: String?,
+    val nsfw: Boolean,
+    val sources: List<MangaSourceDto>,
+    val hasIcon: Boolean = false,
+)
+
+@Serializable
+data class MangaImageBody(
+    val url: String = "",
+    val imageUrl: String? = null,
+)
+
+@Serializable
 data class HealthDto(
     val ok: Boolean,
     val version: String,
     val uptimeMs: Long,
     val extensions: Int,
     val sources: Int,
+    val mangaExtensions: Int = 0,
+    val mangaSources: Int = 0,
     val failedExtensions: Map<String, String> = emptyMap(),
     val capabilities: List<String> = ENGINE_CAPABILITIES,
 )
@@ -171,6 +194,7 @@ private val ENGINE_CAPABILITIES =
         "localHttpServer",
         "videosFirst",
         "responseCache",
+        "manga",
     )
 
 private val json =
@@ -285,6 +309,7 @@ class Api(
     private val token: String,
     private val startedAtMs: Long = System.currentTimeMillis(),
     private val cache: ResponseCache = ResponseCache(CACHE_TTL_MS),
+    private val mangaExtensions: MangaExtensionStore? = null,
 ) {
     fun start(port: Int): HttpServer {
         val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0)
@@ -394,6 +419,35 @@ class Api(
     private fun sourceOf(id: String): AnimeCatalogueSource =
         id.toLongOrNull()?.let { extensions.source(it) } ?: throw HttpError(404, "No installed source $id")
 
+    private fun mangaStore(): MangaExtensionStore =
+        mangaExtensions ?: throw HttpError(404, "Manga extensions are not enabled")
+
+    private fun mangaSourceOf(id: String): CatalogueSource =
+        id.toLongOrNull()?.let { mangaStore().source(it) } ?: throw HttpError(404, "No installed source $id")
+
+    private fun mangaExtensionDto(
+        ext: InstalledExtension,
+        sources: List<CatalogueSource>,
+    ): MangaExtensionDto {
+        val iconPresent = mangaStore().hasIcon(ext.pkg)
+        return MangaExtensionDto(
+            pkg = ext.pkg,
+            name = ext.name,
+            version = ext.version,
+            lib = ext.lib,
+            nsfw = ext.nsfw,
+            sources = sources.map { it.toMangaSourceDto(ext.pkg, iconPresent) },
+            hasIcon = iconPresent,
+        )
+    }
+
+    private fun mangaExtensionJson(pkg: String): MangaExtensionDto {
+        val (ext, sources) =
+            mangaStore().list().firstOrNull { it.first.pkg == pkg }
+                ?: throw HttpError(404, "Extension $pkg is not installed")
+        return mangaExtensionDto(ext, sources)
+    }
+
     private fun page(exchange: HttpExchange) = query(exchange)["page"]?.toIntOrNull()?.coerceIn(1, 10_000) ?: 1
 
     private fun extensionDto(
@@ -427,6 +481,7 @@ class Api(
         when {
             method == "GET" && path == listOf("health") -> {
                 val all = extensions.list()
+                val allManga = mangaExtensions?.list().orEmpty()
                 val health =
                     HealthDto(
                         ok = true,
@@ -434,6 +489,8 @@ class Api(
                         uptimeMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L),
                         extensions = all.size,
                         sources = all.sumOf { it.second.size },
+                        mangaExtensions = allManga.size,
+                        mangaSources = allManga.sumOf { it.second.size },
                         failedExtensions = extensions.loadErrors(),
                     )
                 ResponsePayload.JsonText(json.encodeToString(HealthDto.serializer(), health))
@@ -462,6 +519,44 @@ class Api(
             }
             path.size == 3 && path[0] == "sources" ->
                 ResponsePayload.JsonText(sourceRoute(method, sourceOf(path[1]), path[2], exchange))
+            // Unified Manga (Tachiyomi/Mihon) endpoints for JVM host fallback parity.
+            method == "GET" && path == listOf("manga", "extensions") -> {
+                val list = mangaExtensions?.list().orEmpty()
+                ResponsePayload.JsonText(
+                    json.encodeToString(
+                        ListSerializer(MangaExtensionDto.serializer()),
+                        list.map { (ext, sources) -> mangaExtensionDto(ext, sources) },
+                    ),
+                )
+            }
+            method == "POST" && path == listOf("manga", "extensions") -> {
+                val install = body(exchange, InstallBody.serializer())
+                val installed = mangaStore().install(install.apkUrl, install.pkg)
+                cache.clear()
+                ResponsePayload.JsonText(
+                    json.encodeToString(MangaExtensionDto.serializer(), mangaExtensionJson(installed.pkg)),
+                )
+            }
+            method == "DELETE" && path.size == 3 && path[0] == "manga" && path[1] == "extensions" -> {
+                mangaStore().remove(path[2])
+                cache.clear()
+                ResponsePayload.JsonText(OK)
+            }
+            method == "GET" && path.size == 4 && path[0] == "manga" && path[1] == "extensions" && path[3] == "icon" -> {
+                val icon = mangaStore().icon(path[2]) ?: throw HttpError(404, "No icon for ${path[2]}")
+                ResponsePayload.Binary(icon.bytes, icon.contentType, cacheControl = "public, max-age=86400")
+            }
+            method == "GET" && path == listOf("manga", "sources") -> {
+                val list = mangaExtensions?.list().orEmpty()
+                val sources =
+                    list.flatMap { (ext, srcs) ->
+                        val iconPresent = mangaExtensions?.hasIcon(ext.pkg) == true
+                        srcs.map { it.toMangaSourceDto(ext.pkg, iconPresent) }
+                    }
+                ResponsePayload.JsonText(json.encodeToString(ListSerializer(MangaSourceDto.serializer()), sources))
+            }
+            path.size == 4 && path[0] == "manga" && path[1] == "sources" ->
+                mangaSourceRoute(method, mangaSourceOf(path[2]), path[3], exchange)
             else -> throw HttpError(404, "Not found")
         }
 
@@ -651,6 +746,177 @@ class Api(
                                 )
                             }
                         json.encodeToString(ListSerializer(VideoDto.serializer()), videos)
+                    }
+
+                    else -> throw HttpError(404, "Not found")
+                }
+            }
+        }
+    }
+
+    private fun mangaSourceRoute(
+        method: String,
+        source: CatalogueSource,
+        action: String,
+        exchange: HttpExchange,
+    ): ResponsePayload {
+        val fresh = query(exchange)["fresh"] == "1"
+
+        suspend fun cached(
+            key: String,
+            load: suspend () -> String,
+        ): String {
+            val fullKey = "manga|${source.id}|$key"
+            if (!fresh) cache.get(fullKey)?.let { return it }
+            return load().also { cache.put(fullKey, it) }
+        }
+
+        return runBlocking {
+            withTimeout(REQUEST_TIMEOUT_MS) {
+                when {
+                    method == "GET" && action == "popular" ->
+                        ResponsePayload.JsonText(
+                            cached("popular|${page(exchange)}") {
+                                json.encodeToString(
+                                    MangaPageDto.serializer(),
+                                    source.getPopularManga(page(exchange)).toMangaPageDto(),
+                                )
+                            },
+                        )
+
+                    method == "GET" && action == "latest" -> {
+                        if (!source.supportsLatest) {
+                            throw HttpError(400, "Source ${source.id} does not support latest updates")
+                        }
+                        ResponsePayload.JsonText(
+                            cached("latest|${page(exchange)}") {
+                                json.encodeToString(
+                                    MangaPageDto.serializer(),
+                                    source.getLatestUpdates(page(exchange)).toMangaPageDto(),
+                                )
+                            },
+                        )
+                    }
+
+                    method == "GET" && action == "filters" ->
+                        ResponsePayload.JsonText(
+                            json.encodeToString(
+                                ListSerializer(FilterDto.serializer()),
+                                serializeMangaFilters(source),
+                            ),
+                        )
+
+                    method == "GET" && action == "search" -> {
+                        val result = source.getSearchManga(page(exchange), query(exchange)["q"].orEmpty(), FilterList())
+                        ResponsePayload.JsonText(
+                            json.encodeToString(MangaPageDto.serializer(), result.toMangaPageDto()),
+                        )
+                    }
+
+                    method == "POST" && action == "search" -> {
+                        val req = body(exchange, SearchBody.serializer())
+                        val filters = applyMangaFilterChanges(source, req.filters)
+                        val result = source.getSearchManga(page(exchange), req.query, filters)
+                        ResponsePayload.JsonText(
+                            json.encodeToString(MangaPageDto.serializer(), result.toMangaPageDto()),
+                        )
+                    }
+
+                    method == "GET" && action == "preferences" ->
+                        ResponsePayload.JsonText(
+                            json.encodeToString(
+                                ListSerializer(PreferenceDto.serializer()),
+                                listMangaSourcePreferences(source),
+                            ),
+                        )
+
+                    method == "POST" && action == "preferences" -> {
+                        val update = body(exchange, PreferenceUpdateBody.serializer())
+                        val changed = updateMangaSourcePreference(source, update)
+                        if (changed) cache.clear()
+                        val refreshed =
+                            if (changed) {
+                                val pkg = mangaStore().packageOf(source.id)
+                                if (pkg != null) {
+                                    mangaStore().reload(pkg).firstOrNull { it.id == source.id } ?: source
+                                } else {
+                                    source
+                                }
+                            } else {
+                                source
+                            }
+                        ResponsePayload.JsonText(
+                            json.encodeToString(
+                                ListSerializer(PreferenceDto.serializer()),
+                                listMangaSourcePreferences(refreshed),
+                            ),
+                        )
+                    }
+
+                    method == "POST" && action == "details" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        ResponsePayload.JsonText(
+                            cached("details|${item.url}|${item.title}|${item.thumbnailUrl}") {
+                                val manga =
+                                    SManga.create().apply {
+                                        url = item.url
+                                        title = item.title
+                                        thumbnail_url = item.thumbnailUrl
+                                    }
+                                val updated =
+                                    source.getMangaUpdate(
+                                        manga,
+                                        emptyList(),
+                                        fetchDetails = true,
+                                        fetchChapters = false,
+                                    ).manga
+                                if (runCatching { updated.url }.getOrDefault("").isBlank()) updated.url = item.url
+                                if (runCatching { updated.title }.getOrDefault("").isBlank()) updated.title = item.title
+                                if (updated.thumbnail_url.isNullOrBlank() && !item.thumbnailUrl.isNullOrBlank()) {
+                                    updated.thumbnail_url = item.thumbnailUrl
+                                }
+                                json.encodeToString(MangaDto.serializer(), updated.toMangaDto())
+                            },
+                        )
+                    }
+
+                    method == "POST" && action == "chapters" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        val manga =
+                            SManga.create().apply {
+                                url = item.url
+                                title = item.title
+                            }
+                        val chapters =
+                            source.getMangaUpdate(
+                                manga,
+                                emptyList(),
+                                fetchDetails = false,
+                                fetchChapters = true,
+                            ).chapters.map { it.toChapterDto() }
+                        ResponsePayload.JsonText(
+                            json.encodeToString(ListSerializer(ChapterDto.serializer()), chapters),
+                        )
+                    }
+
+                    method == "POST" && action == "pages" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        val chapter =
+                            SChapter.create().apply {
+                                url = item.url
+                                name = item.name.ifBlank { item.title }
+                            }
+                        val pages = fetchMangaPagesResolved(source, chapter)
+                        ResponsePayload.JsonText(
+                            json.encodeToString(ListSerializer(MangaChapterPageDto.serializer()), pages),
+                        )
+                    }
+
+                    method == "POST" && action == "image" -> {
+                        val req = body(exchange, MangaImageBody.serializer())
+                        val img = fetchMangaImageBytes(source, req.url, req.imageUrl)
+                        val bytes = java.util.Base64.getDecoder().decode(img.bodyBase64)
+                        ResponsePayload.Binary(bytes, img.contentType, cacheControl = "public, max-age=3600")
                     }
 
                     else -> throw HttpError(404, "Not found")
