@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -23,6 +23,7 @@ use url::Url;
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_HEAP_MB: u64 = 128;
 const WORKER_READY_TIMEOUT_SECS: u64 = 45;
+pub(crate) const MEDIA_LEASE: Duration = Duration::from_secs(120);
 pub const DEFAULT_SOLVER_TIMEOUT_SECS: u64 = 120;
 
 /// FlareSolverr / Byparr compatible HTTP solver configuration forwarded to the micro-JVM worker.
@@ -137,19 +138,45 @@ struct LiveWorker {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, WorkerCallError>>>>>,
     child: Mutex<Child>,
-    last_used: Mutex<Instant>,
+    last_used: std::sync::Mutex<Instant>,
+    active: AtomicUsize,
+    media_until: std::sync::Mutex<Option<Instant>>,
     next_id: AtomicU64,
 }
 
 impl LiveWorker {
-    async fn is_idle(&self) -> bool {
-        self.pending.lock().await.is_empty()
+    fn idle_for(&self, duration: Duration) -> bool {
+        self.active.load(Ordering::Acquire) == 0
+            && !self.media_until.lock().unwrap().is_some_and(|until| until > Instant::now())
+            && self.last_used.lock().unwrap().elapsed() >= duration
+    }
+
+    fn reserve(self: &Arc<Self>) -> WorkerUse {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        WorkerUse(Arc::clone(self))
     }
 
     async fn terminate(&self) {
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+}
+
+pub(crate) struct WorkerUse(Arc<LiveWorker>);
+
+impl Drop for WorkerUse {
+    fn drop(&mut self) {
+        *self.0.last_used.lock().unwrap() = Instant::now();
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn take_generation<T>(slot: &mut Option<Arc<T>>, expected: &Arc<T>) -> Option<Arc<T>> {
+    if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, expected)) {
+        slot.take()
+    } else {
+        None
     }
 }
 
@@ -172,23 +199,17 @@ impl DexWorkerPool {
         };
 
         // Background idle reaper: kills the micro-JVM when unused so Java RAM drops back to 0 MB.
-        let live_ref = Arc::clone(&pool.live);
+        let live_ref = Arc::downgrade(&pool.live);
         let idle_timeout = pool.config.idle_timeout;
         if idle_timeout > Duration::ZERO {
             tokio::spawn(async move {
                 let tick = Duration::from_secs(5).min(idle_timeout);
                 loop {
                     tokio::time::sleep(tick).await;
+                    let Some(live) = live_ref.upgrade() else { break };
                     let stale = {
-                        let mut guard = live_ref.lock().await;
-                        let should_reap = match guard.as_ref() {
-                            Some(w) => {
-                                w.is_idle().await
-                                    && w.last_used.lock().await.elapsed() >= idle_timeout
-                            }
-                            None => false,
-                        };
-                        if should_reap {
+                        let mut guard = live.lock().await;
+                        if guard.as_ref().is_some_and(|worker| worker.idle_for(idle_timeout)) {
                             guard.take()
                         } else {
                             None
@@ -243,18 +264,25 @@ impl DexWorkerPool {
     }
 
     pub async fn shutdown(&self) {
+        let _spawn = self.spawn_lock.lock().await;
         let worker = self.live.lock().await.take();
-        if let Some(w) = worker {
-            w.terminate().await;
+        if let Some(worker) = worker {
+            worker.terminate().await;
         }
     }
 
+    async fn retire(&self, worker: &Arc<LiveWorker>) {
+        {
+            let mut live = self.live.lock().await;
+            take_generation(&mut live, worker);
+        }
+        worker.terminate().await;
+    }
+
     pub async fn unload_package(&self, cache_key: &str) {
-        let worker = self.live.lock().await.clone();
-        if worker.is_some() {
-            let _ = self
-                .call("unload", json!({ "cacheKey": cache_key }), Duration::from_secs(5))
-                .await;
+        let work = self.live.lock().await.as_ref().map(LiveWorker::reserve);
+        if let Some(work) = work {
+            let _ = self.run_call(work, "unload", json!({ "cacheKey": cache_key }), Duration::from_secs(5)).await;
         }
     }
 
@@ -264,52 +292,83 @@ impl DexWorkerPool {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, WorkerCallError> {
-        let worker = self.get_or_spawn().await?;
-        *worker.last_used.lock().await = Instant::now();
-
-        let id = worker.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        worker.pending.lock().await.insert(id, tx);
-
-        let mut line = serde_json::to_string(&WorkerReq { id, op, params })
-            .map_err(|e| WorkerCallError::new(500, format!("Serialize worker req failed: {e}")))?;
-        line.push('\n');
-
-        {
-            let mut stdin = worker.stdin.lock().await;
-            if let Err(e) = stdin.write_all(line.as_bytes()).await {
-                worker.pending.lock().await.remove(&id);
-                self.shutdown().await;
-                return Err(WorkerCallError::new(502, format!("Worker stdin write failed: {e}")));
-            }
-            let _ = stdin.flush().await;
-        }
-
-        let res = tokio::time::timeout(timeout, rx).await;
-        *worker.last_used.lock().await = Instant::now();
-
-        match res {
-            Ok(Ok(inner)) => inner,
-            Ok(Err(_)) => {
-                self.shutdown().await;
-                Err(WorkerCallError::new(502, "DEX worker exited unexpectedly"))
-            }
-            Err(_) => {
-                worker.pending.lock().await.remove(&id);
-                // Kill hung worker so stuck extension threads don't leak memory.
-                self.shutdown().await;
-                Err(WorkerCallError::new(504, "Upstream source timed out"))
-            }
-        }
+        let work = self.get_or_spawn().await?;
+        self.run_call(work, op, params, timeout).await
     }
 
-    async fn get_or_spawn(&self) -> Result<Arc<LiveWorker>, WorkerCallError> {
-        if let Some(existing) = self.live.lock().await.clone() {
+    pub(crate) async fn lease_playback(
+        &self,
+        key: &str,
+        source_id: i64,
+        port: u16,
+    ) -> Result<WorkerUse, WorkerCallError> {
+        let work = self.live.lock().await.as_ref().map(LiveWorker::reserve)
+            .ok_or_else(|| WorkerCallError::new(410, "Playback lease expired"))?;
+        self.run_call(
+            work.0.reserve(),
+            "lease_playback",
+            json!({ "cacheKey": key, "sourceId": source_id, "port": port }),
+            Duration::from_secs(10),
+        ).await?;
+        *work.0.media_until.lock().unwrap() = Some(Instant::now() + MEDIA_LEASE);
+        Ok(work)
+    }
+
+    async fn run_call(
+        &self,
+        work: WorkerUse,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, WorkerCallError> {
+        let id = work.0.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut line = serde_json::to_string(&WorkerReq { id, op, params })
+            .map_err(|error| WorkerCallError::new(500, format!("Serialize worker request: {error}")))?;
+        line.push('\n');
+
+        // Once assigned, finish this bounded write independently of HTTP caller cancellation.
+        // Cancelling a partial line would corrupt the shared IPC stream.
+        let pool = self.clone();
+        tokio::spawn(async move {
+            let worker = &work.0;
+            let (tx, rx) = oneshot::channel();
+            worker.pending.lock().await.insert(id, tx);
+            let result = tokio::time::timeout(timeout, async {
+                {
+                    let mut stdin = worker.stdin.lock().await;
+                    stdin.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+                    stdin.flush().await.map_err(|error| error.to_string())?;
+                }
+                rx.await.map_err(|_| "DEX worker exited unexpectedly".to_string())
+            }).await;
+            worker.pending.lock().await.remove(&id);
+            match result {
+                Ok(Ok(reply)) => {
+                    if reply.as_ref().is_ok_and(|value| value["localPlaybackPort"].as_u64().is_some()) {
+                        *worker.media_until.lock().unwrap() = Some(Instant::now() + MEDIA_LEASE);
+                    }
+                    reply
+                },
+                Ok(Err(error)) => {
+                    pool.retire(worker).await;
+                    Err(WorkerCallError::new(502, error))
+                }
+                Err(_) => {
+                    pool.retire(worker).await;
+                    Err(WorkerCallError::new(504, "Upstream source timed out"))
+                }
+            }
+        })
+        .await
+        .map_err(|error| WorkerCallError::new(502, format!("Worker dispatch stopped: {error}")))?
+    }
+
+    async fn get_or_spawn(&self) -> Result<WorkerUse, WorkerCallError> {
+        if let Some(existing) = self.live.lock().await.as_ref().map(LiveWorker::reserve) {
             return Ok(existing);
         }
-
         let _guard = self.spawn_lock.lock().await;
-        if let Some(existing) = self.live.lock().await.clone() {
+        if let Some(existing) = self.live.lock().await.as_ref().map(LiveWorker::reserve) {
             return Ok(existing);
         }
 
@@ -434,11 +493,16 @@ impl DexWorkerPool {
             stdin,
             pending: Arc::clone(&pending),
             child: Mutex::new(child),
-            last_used: Mutex::new(Instant::now()),
+            last_used: std::sync::Mutex::new(Instant::now()),
+            active: AtomicUsize::new(0),
+            media_until: std::sync::Mutex::new(None),
             next_id: AtomicU64::new(1),
         });
 
-        let live_ref = Arc::clone(&self.live);
+        let work = worker.reserve();
+        *self.live.lock().await = Some(Arc::clone(&worker));
+        let live_ref = Arc::downgrade(&self.live);
+        let exiting = Arc::downgrade(&worker);
         let pending_ref = Arc::clone(&pending);
         tokio::spawn(async move {
             let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
@@ -468,15 +532,21 @@ impl DexWorkerPool {
                     }
                 }
             }
-            let mut p = pending_ref.lock().await;
-            for (_, tx) in p.drain() {
+            let outstanding = std::mem::take(&mut *pending_ref.lock().await);
+            for (_, tx) in outstanding {
                 let _ = tx.send(Err(WorkerCallError::new(502, "DEX worker exited")));
             }
-            *live_ref.lock().await = None;
+            if let (Some(live), Some(worker)) = (live_ref.upgrade(), exiting.upgrade()) {
+                let mut slot = live.lock().await;
+                let retired = take_generation(&mut slot, &worker);
+                drop(slot);
+                if let Some(retired) = retired {
+                    retired.terminate().await;
+                }
+            }
         });
 
-        *self.live.lock().await = Some(Arc::clone(&worker));
-        Ok(worker)
+        Ok(work)
     }
 }
 

@@ -7,6 +7,7 @@
 
 mod api;
 mod apk;
+mod playback;
 mod ssrf;
 mod store;
 mod worker_pool;
@@ -91,6 +92,7 @@ async fn main() {
         store,
         worker,
         http: build_no_redirect_client(),
+        playback: playback::PlaybackRegistry::new(),
         started_at: Instant::now(),
         install_locks: Arc::new(Mutex::new(HashMap::new())),
     };

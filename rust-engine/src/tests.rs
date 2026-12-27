@@ -1,6 +1,6 @@
-use crate::api::{build_router, ApiConfig, AppState};
+use crate::api::{build_router, direct_image_headers, ApiConfig, AppState};
 use crate::apk::{detect_image_content_type, extract_apk_icon, validate_package_name};
-use crate::ssrf::{build_no_redirect_client, validate_https_url};
+use crate::ssrf::{build_no_redirect_client, public_addresses, redirect_target, validate_https_url};
 use crate::store::{EngineStore, ExtensionRecord, SourceRecord};
 use crate::worker_pool::{normalize_solver_url, DexWorkerPool, SolverConfig, WorkerConfig};
 use axum::body::Body;
@@ -44,6 +44,7 @@ fn make_test_state(dir: PathBuf, token: &str) -> AppState {
         store,
         worker,
         http: build_no_redirect_client(),
+        playback: crate::playback::PlaybackRegistry::new(),
         started_at: Instant::now(),
         install_locks: Arc::new(Mutex::new(HashMap::new())),
     }
@@ -63,6 +64,58 @@ fn validates_package_names_and_ssrf_urls() {
     assert!(validate_https_url("https://[::1]/ext.apk").is_err());
     assert!(validate_https_url("https://user:pass@example.com/ext.apk").is_err());
     assert!(validate_https_url("https://localhost/ext.apk").is_err());
+    assert!(validate_https_url("https://localhost./ext.apk").is_err());
+    assert!(validate_https_url("https://reader.local./ext.apk").is_err());
+}
+
+#[test]
+fn public_https_policy_preserves_checked_addresses_and_validates_redirects() {
+    let public = [
+        "1.1.1.1:0".parse().unwrap(),
+        "[2606:4700:4700::1111]:0".parse().unwrap(),
+    ];
+    assert_eq!(public_addresses(public).unwrap(), public);
+    assert!(public_addresses([]).is_err());
+    assert!(public_addresses([public[0], "127.0.0.1:0".parse().unwrap()]).is_err());
+
+    let base = validate_https_url("https://source.example/catalog/list.json").unwrap();
+    assert_eq!(
+        redirect_target(&base, "../mirror.json").unwrap().as_str(),
+        "https://source.example/mirror.json"
+    );
+    assert!(redirect_target(&base, "https://cdn.example/archive.apk").is_ok());
+    assert!(redirect_target(&base, "http://source.example/archive.apk").is_err());
+    assert!(redirect_target(&base, "https://[::1]/archive.apk").is_err());
+}
+
+#[test]
+fn direct_image_headers_scope_source_credentials_to_its_origin() {
+    let base = "https://source.example/";
+    let source_headers = HashMap::from([
+        ("Authorization".into(), "Bearer fixture".into()),
+        ("Cookie".into(), "fixture=1".into()),
+        ("X-API-Key".into(), "fixture-credential".into()),
+        ("Referer".into(), "https://source.example/library?context=fixture".into()),
+        ("User-Agent".into(), "Fixture Viewer".into()),
+        ("Host".into(), "unrelated.example".into()),
+    ]);
+    let origin = url::Url::parse(base).unwrap();
+    let same_origin = direct_image_headers(&source_headers, base, &origin);
+    assert_eq!(same_origin["authorization"], "Bearer fixture");
+    assert_eq!(same_origin["cookie"], "fixture=1");
+    assert_eq!(same_origin["x-api-key"], "fixture-credential");
+    assert!(!same_origin.contains_key("host"));
+
+    let other_port = url::Url::parse("https://source.example:8443/page.png").unwrap();
+    let cdn_url = url::Url::parse("https://mirror.example/page.png").unwrap();
+    for target in [other_port, cdn_url] {
+        let other = direct_image_headers(&source_headers, base, &target);
+        assert!(!other.contains_key("authorization"));
+        assert!(!other.contains_key("cookie"));
+        assert!(!other.contains_key("x-api-key"));
+        assert_eq!(other["referer"], base);
+        assert_eq!(other["user-agent"], "Fixture Viewer");
+    }
 }
 
 #[test]
@@ -246,7 +299,23 @@ async fn bearer_auth_health_and_zero_jvm_sqlite_endpoints() {
     .unwrap();
     assert_eq!(mp_v["mangas"][0]["title"], "Cached Manga");
 
-    // 4. Manga repos CRUD
+    // 4. Direct image admission returns the policy error before trying the JVM worker.
+    let rejected_image = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/manga/sources/2002/image?direct=1")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"imageUrl":"https://localhost./fixture.png"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected_image.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Manga repos CRUD
     let add_repo = app
         .clone()
         .oneshot(

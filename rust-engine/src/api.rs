@@ -4,7 +4,7 @@
 //! `/manga/*` endpoints so one ~6 MB Rust engine replaces both JVM servers.
 
 use crate::apk::{detect_image_content_type, extract_apk_icon, validate_package_name, write_atomically};
-use crate::ssrf::{download_apk_safely, fetch_https_json, require_public_host, validate_https_url};
+use crate::ssrf::{download_apk_safely, fetch_https_json, validate_https_url, PublicHttpsClient};
 use crate::store::{EngineStore, ExtensionRecord, SourceRecord};
 use crate::worker_pool::{
     normalize_solver_url, DexWorkerPool, SolverConfig, WorkerCallError, DEFAULT_SOLVER_TIMEOUT_SECS,
@@ -40,6 +40,7 @@ pub const ENGINE_CAPABILITIES: &[&str] = &[
     "related",
     "resolveUrl",
     "localHttpServer",
+    "workerPlayback",
     "videosFirst",
     "responseCache",
     "manga",
@@ -60,7 +61,8 @@ pub struct AppState {
     pub config: Arc<ApiConfig>,
     pub store: EngineStore,
     pub worker: DexWorkerPool,
-    pub http: reqwest::Client,
+    pub http: PublicHttpsClient,
+    pub(crate) playback: crate::playback::PlaybackRegistry,
     pub started_at: Instant,
     pub install_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
@@ -88,7 +90,7 @@ fn json_ok(value: Value) -> Response {
         .into_response()
 }
 
-fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     let body = json!({ "error": msg.into() }).to_string();
     (
         status,
@@ -557,6 +559,11 @@ async fn dispatch_source_call(
     let op = if kind == "manga" { "manga_call" } else { "anime_call" };
     match state.worker.call(op, Value::Object(params), effective_timeout).await {
         Ok(val) => {
+            let val = if kind == "anime" && action == "videos" {
+                state.playback.annotate(val, &source.pkg, source_id).await
+            } else {
+                val
+            };
             if let Some(ck) = cache_key {
                 state.store.cache_put(kind, source_id, &ck, &val);
             }
@@ -1125,9 +1132,54 @@ async fn manga_pages(
     .await
 }
 
-/// Fetches a manga page/cover image: uses pure-Rust `reqwest` with cached source headers when
-/// `?direct=1` is passed (0 MB JVM!), or runs through the micro-JVM `HttpSource.getImage`
-/// for sources with custom tile-descrambling/cookie OkHttp interceptors.
+pub(crate) fn direct_image_headers(
+    source_headers: &HashMap<String, String>,
+    source_base: &str,
+    destination: &url::Url,
+) -> HeaderMap {
+    let same_origin = url::Url::parse(source_base)
+        .is_ok_and(|source| source.origin() == destination.origin());
+    let mut headers = HeaderMap::new();
+    for (key, value) in source_headers {
+        let Ok(name) = HeaderName::from_bytes(key.as_bytes()) else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "host" | "connection" | "keep-alive" | "proxy-connection" | "proxy-authenticate"
+                | "proxy-authorization" | "content-length" | "transfer-encoding" | "te"
+                | "trailer" | "upgrade" | "accept-encoding"
+        ) {
+            continue;
+        }
+        let value = if same_origin
+            || matches!(name.as_str(), "accept" | "accept-language" | "user-agent")
+        {
+            HeaderValue::from_str(value)
+        } else if matches!(name.as_str(), "referer" | "origin") {
+            // A source may need a CDN referrer. On other origins, omit its path and any
+            // private query or account data embedded in the original header.
+            let Ok(url) = validate_https_url(value) else {
+                continue;
+            };
+            let origin = url.origin().ascii_serialization();
+            if name == header::REFERER {
+                HeaderValue::from_str(&format!("{origin}/"))
+            } else {
+                HeaderValue::from_str(&origin)
+            }
+        } else {
+            continue;
+        };
+        if let Ok(value) = value {
+            headers.insert(name, value);
+        }
+    }
+    headers
+}
+
+/// Fetches a manga page or cover. Direct requests use the guarded Rust client. Other
+/// requests use the source's JVM image method for custom interceptors or transforms.
 async fn manga_image(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1143,41 +1195,44 @@ async fn manga_image(
     let page_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
 
     if q.direct.as_deref() == Some("1") {
-        if let Some(raw) = image_url {
-            if let Ok(parsed) = validate_https_url(raw) {
-                if require_public_host(&parsed).await.is_ok() {
-                    let mut hmap = HeaderMap::new();
-                    for (k, v) in &source.headers {
-                        if let (Ok(hn), Ok(hv)) =
-                            (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v))
-                        {
-                            hmap.insert(hn, hv);
-                        }
-                    }
-                    if let Ok(resp) = state.http.get(parsed).headers(hmap).send().await {
-                        if resp.status().is_success() {
-                            let ct = resp
-                                .headers()
-                                .get(header::CONTENT_TYPE)
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("image/jpeg")
-                                .to_string();
-                            if let Ok(bytes) = resp.bytes().await {
-                                return (
-                                    StatusCode::OK,
-                                    [
-                                        (header::CONTENT_TYPE, ct),
-                                        (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
-                                    ],
-                                    bytes,
-                                )
-                                    .into_response();
-                            }
-                        }
-                    }
-                }
-            }
+        let Some(image_url) = image_url else {
+            return json_err(StatusCode::BAD_REQUEST, "Direct image requests require imageUrl");
+        };
+        if let Err(error) = validate_https_url(image_url) {
+            return json_err(StatusCode::BAD_REQUEST, error);
         }
+        // Direct mode never hands a rejected destination to the JVM's separate HTTP stack.
+        let response = match state
+            .http
+            .get(image_url, |url| direct_image_headers(&source.headers, &source.base_url, url))
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => return json_err(StatusCode::BAD_GATEWAY, format!("Image fetch failed: {error}")),
+        };
+        if !response.status().is_success() {
+            return json_err(StatusCode::BAD_GATEWAY, format!("Image fetch answered {}", response.status()));
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("image/jpeg"));
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => return json_err(StatusCode::BAD_GATEWAY, "Failed reading image response"),
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+                (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+                (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox")),
+            ],
+            bytes,
+        )
+            .into_response();
     }
 
     let effective_timeout = state
@@ -1272,6 +1327,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/manga/sources/{id}/image", post(manga_image))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route("/playback/{handle}/{*path}", get(crate::playback::playback).head(crate::playback::playback))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .with_state(state)
 }

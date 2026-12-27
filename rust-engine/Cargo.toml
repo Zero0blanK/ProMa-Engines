@@ -10,6 +10,7 @@ description = "ProMa-Engines: Ultra-low-RAM Rust unified Anime (Aniyomi) + Manga
 axum = "0.8"
 base64 = "0.22"
 futures-util = "0.3"
+getrandom = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

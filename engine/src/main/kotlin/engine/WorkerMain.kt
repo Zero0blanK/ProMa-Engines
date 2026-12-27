@@ -54,6 +54,7 @@ private val ANIME_SUPPORTED_LIBS = setOf(14.0, 16.0, 17.0)
 private const val MANGA_MIN_LIB = 1.2
 private const val MANGA_MAX_LIB = 2.0
 private const val MAX_LOADED_PACKAGES = 2
+private const val PLAYBACK_LEASE_NS = 120_000_000_000L
 
 @Serializable
 private data class WorkerRequest(
@@ -92,6 +93,7 @@ private class WorkerRuntime(
     private val dataDir: Path,
 ) {
     private val localServers = LocalHttpServers()
+    private val playbackUntil = mutableMapOf<String, Long>()
     // LinkedHashMap in access-order gives O(1) LRU eviction so only MAX_LOADED_PACKAGES stay in Metaspace.
     private val loaded = LinkedHashMap<String, LoadedBundle>(4, 0.75f, true)
 
@@ -108,6 +110,20 @@ private class WorkerRuntime(
                     "convert_apk" -> handleConvertApk(req.params)
                     "anime_call" -> handleAnimeCall(req.params)
                     "manga_call" -> handleMangaCall(req.params)
+                    "lease_playback" -> {
+                        val key = req.params["cacheKey"]?.jsonPrimitive?.contentOrNull
+                        val sourceId = req.params["sourceId"]?.jsonPrimitive?.longOrNull
+                        val port = req.params["port"]?.jsonPrimitive?.intOrNull
+                        val bundle = loaded[key] as? LoadedBundle.Anime
+                        if (key == null || sourceId == null || port == null ||
+                            bundle?.sources?.any { it.id == sourceId } != true ||
+                            localServers.activePort(sourceId) != port
+                        ) {
+                            return WorkerResponse(req.id, ok = false, status = 410, error = "Playback lease expired")
+                        }
+                        playbackUntil[key] = System.nanoTime() + PLAYBACK_LEASE_NS
+                        buildJsonObject { put("ok", true) }
+                    }
                     "unload" -> {
                         val key = req.params["cacheKey"]?.jsonPrimitive?.contentOrNull
                             ?: req.params["pkg"]?.jsonPrimitive?.contentOrNull
@@ -150,6 +166,7 @@ private class WorkerRuntime(
     }
 
     private fun unloadKey(key: String) {
+        playbackUntil.remove(key)
         val removed = loaded.remove(key) ?: return
         if (removed is LoadedBundle.Anime) {
             for (s in removed.sources) localServers.stopFor(s.id)
@@ -159,7 +176,10 @@ private class WorkerRuntime(
 
     private fun evictIfNeeded(exceptKey: String) {
         while (loaded.size >= MAX_LOADED_PACKAGES) {
-            val oldest = loaded.keys.firstOrNull { it != exceptKey } ?: break
+            val now = System.nanoTime()
+            val oldest = loaded.keys.firstOrNull { key ->
+                key != exceptKey && playbackUntil[key]?.let { it - now > 0 } != true
+            } ?: throw ExtensionError("The worker's package slots are in use by active playback")
             unloadKey(oldest)
         }
     }
@@ -185,8 +205,14 @@ private class WorkerRuntime(
                 if (info.reqFeatures.orEmpty().none { it.name == "tachiyomi.extension" }) {
                     throw ExtensionError("$expectedPkg is not a Tachiyomi/Mihon manga extension")
                 }
-                val libStr = meta.getString("tachiyomi.extension.lib")
-                    ?: info.versionName.substringBefore('.', "").takeIf { it.isNotBlank() }
+                val libStr =
+                    meta.getString("tachiyomix.extensionLib")
+                        ?.trim()
+                        ?.takeIf { it.toDoubleOrNull()?.let { n -> n > 0.0 } == true }
+                        ?: meta.getString("tachiyomi.extension.lib")
+                            ?.trim()
+                            ?.takeIf { it.toDoubleOrNull()?.let { n -> n > 0.0 } == true }
+                        ?: info.versionName.substringBeforeLast('.', "").takeIf { it.isNotBlank() }
                 val libNum = libStr?.toDoubleOrNull()
                 if (libNum != null && (libNum < MANGA_MIN_LIB || libNum > MANGA_MAX_LIB)) {
                     throw ExtensionError("$expectedPkg needs manga extension lib $libStr; supported: $MANGA_MIN_LIB..$MANGA_MAX_LIB")
@@ -196,9 +222,13 @@ private class WorkerRuntime(
                         ?: throw ExtensionError("$expectedPkg names no manga extension class")
                 val resolvedClass = if (declared.startsWith(".")) info.packageName + declared else declared
                 val extName =
-                    info.applicationInfo.nonLocalizedLabel?.toString()?.removePrefix("Tachiyomi: ")?.trim()
-                        ?.takeIf { it.isNotBlank() } ?: info.packageName
-                val isNsfw = meta.getString("tachiyomi.extension.nsfw") == "1"
+                    meta.getString("tachiyomix.name")?.trim()?.takeIf { it.isNotBlank() }
+                        ?: info.applicationInfo.nonLocalizedLabel?.toString()?.removePrefix("Tachiyomi: ")?.trim()
+                            ?.takeIf { it.isNotBlank() }
+                        ?: info.packageName
+                val isNsfw =
+                    meta.getString("tachiyomix.contentWarning")?.toIntOrNull()?.let { it > 0 } == true ||
+                        meta.getString("tachiyomi.extension.nsfw") == "1"
                 Tuple4(extName, libStr, resolvedClass, isNsfw)
             } else {
                 if (info.reqFeatures.orEmpty().none { it.name == "tachiyomi.animeextension" }) {
@@ -453,7 +483,18 @@ private class WorkerRuntime(
                                     hoster = resolved.hosterName,
                                 )
                             }
-                        workerJson.encodeToJsonElement(ListSerializer(VideoDto.serializer()), videos)
+                        val payload = workerJson.encodeToJsonElement(ListSerializer(VideoDto.serializer()), videos)
+                        val port = localServers.activePort(sourceId)
+                        if (port == null) {
+                            payload
+                        } else {
+                            // Rust verifies each returned URL against this actual bound port.
+                            playbackUntil["anime:$pkg"] = System.nanoTime() + PLAYBACK_LEASE_NS
+                            buildJsonObject {
+                                put("videos", payload)
+                                put("localPlaybackPort", port)
+                            }
+                        }
                     }
                     else -> throw IllegalArgumentException("Unknown anime action: $action")
                 }

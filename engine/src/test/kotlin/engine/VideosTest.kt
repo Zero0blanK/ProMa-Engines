@@ -5,17 +5,27 @@ import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimeRelation
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
 import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import okhttp3.Headers
 import rx.Observable
+import java.io.IOException
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.URI
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class VideosTest {
@@ -58,6 +68,88 @@ class VideosTest {
             url = "/ep/1"
             name = "Episode 1"
         }
+
+    private class LocalSource(private val server: () -> HttpServer) : AnimeHttpSource() {
+        override val baseUrl = "https://source.example"
+        override val name = "Local playback fixture"
+        override val lang = "en"
+        override val supportsLatest = false
+
+        override fun headersBuilder() = Headers.Builder()
+
+        override fun createHttpServer() = server()
+
+        override suspend fun getHosterList(episode: SEpisode): List<Hoster> =
+            listOf(
+                Hoster(
+                    hosterName = "Local",
+                    videoList = listOf(
+                        Video(
+                            videoUrl = "${HttpServer.PLACEHOLDER_URL}/episode.m3u8",
+                            videoTitle = "Fixture",
+                            audioTracks = listOf(Track("${HttpServer.PLACEHOLDER_URL}/audio.m3u8", "Japanese")),
+                            subtitleTracks = listOf(Track("${HttpServer.PLACEHOLDER_URL}/captions.vtt", "English")),
+                            initialized = true,
+                        ),
+                    ),
+                ),
+            )
+    }
+
+    @Test
+    fun `local playback binds to IPv4 loopback and advertises one reachable origin`() = runBlocking {
+        ServerSocket().use { listener ->
+            val server = object : HttpServer() {
+                init {
+                    serverSocketFactory = NanoHTTPD.ServerSocketFactory { listener }
+                }
+
+                override fun serve(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response =
+                    newFixedLengthResponse("local fixture playback")
+            }
+            val servers = LocalHttpServers()
+            val source = LocalSource { server }
+            try {
+                val video = resolveEpisodeVideos(source, sampleEpisode(), servers).single().video
+                assertEquals("127.0.0.1", listener.inetAddress.hostAddress)
+                assertEquals(listener.localPort, server.listeningPort)
+                assertEquals("${server.url}/episode.m3u8", video.videoUrl)
+                assertEquals("${server.url}/audio.m3u8", video.audioTracks.single().url)
+                assertEquals("${server.url}/captions.vtt", video.subtitleTracks.single().url)
+                assertEquals(server.url, servers.ensureStarted(source))
+                val connection = URI(video.videoUrl).toURL().openConnection(Proxy.NO_PROXY)
+                connection.connectTimeout = 2_000
+                connection.readTimeout = 2_000
+                assertEquals("local fixture playback", connection.getInputStream().bufferedReader().use { it.readText() })
+            } finally {
+                servers.stopAll()
+            }
+            assertFalse(server.isRunning())
+        }
+    }
+
+    @Test
+    fun `startup failure reaches the caller and a retry opens a new listener`() = runBlocking {
+        val failed = object : HttpServer() {
+            init {
+                serverSocketFactory = NanoHTTPD.ServerSocketFactory { throw IOException("Fixture startup failure") }
+            }
+        }
+        val healthy = HttpServer()
+        var attempts = 0
+        val source = LocalSource { if (attempts++ == 0) failed else healthy }
+        val servers = LocalHttpServers()
+        try {
+            val error = assertFailsWith<IOException> { resolveEpisodeVideos(source, sampleEpisode(), servers) }
+            assertEquals("Fixture startup failure", error.message)
+            assertFalse(failed.isRunning())
+            val retry = resolveEpisodeVideos(source, sampleEpisode(), servers).single().video
+            assertEquals("${healthy.url}/episode.m3u8", retry.videoUrl)
+            assertEquals(2, attempts)
+        } finally {
+            servers.stopAll()
+        }
+    }
 
     @Test
     fun `falls back to getVideoList on UnsupportedOperationException and filters unusable urls`() = runBlocking {

@@ -34,6 +34,7 @@ private const val HOSTER_CONCURRENCY = 4
 private const val VIDEO_CONCURRENCY = 4
 private const val HOSTER_TIMEOUT_MS = 25_000L
 private const val VIDEO_TIMEOUT_MS = 15_000L
+private val LOCAL_PLAYBACK_PLACEHOLDER = Regex("${Regex.escape(HttpServer.PLACEHOLDER_URL)}(?!\\d)")
 
 /** A resolved video paired with the hoster name it came from (if any) and effective headers. */
 data class ResolvedVideo(
@@ -49,24 +50,29 @@ data class ResolvedVideo(
 class LocalHttpServers {
     private val servers = ConcurrentHashMap<Long, HttpServer>()
 
-    fun ensureStarted(source: AnimeHttpSource): Int? {
-        val existing = servers[source.id]
-        if (existing != null && existing.isRunning() && existing.listeningPort > 0) {
-            return existing.listeningPort
-        }
-        val created =
+    fun ensureStarted(source: AnimeHttpSource): String {
+        val server =
             servers.compute(source.id) { _, current ->
-                if (current != null && current.isRunning() && current.listeningPort > 0) {
-                    current
-                } else {
-                    runCatching { current?.stop() }
-                    runCatching {
-                        source.createHttpServer()?.also { it.start() }
-                    }.getOrNull()
+                if (current != null && current.isRunning()) return@compute current
+                current?.stop()
+
+                val next = checkNotNull(source.createHttpServer()) {
+                    "Source ${source.name} did not provide its local playback server"
+                }
+                try {
+                    next.start()
+                    check(next.isRunning()) { "Local playback server for ${source.name} did not start" }
+                    next
+                } catch (error: Exception) {
+                    runCatching { next.stop() }.exceptionOrNull()?.let(error::addSuppressed)
+                    throw error
                 }
             }
-        return created?.takeIf { it.isRunning() && it.listeningPort > 0 }?.listeningPort
+        return checkNotNull(server).url
     }
+
+    fun activePort(sourceId: Long): Int? =
+        servers[sourceId]?.takeIf { it.isRunning() }?.listeningPort
 
     fun stopFor(sourceId: Long) {
         servers.remove(sourceId)?.let { runCatching { it.stop() } }
@@ -247,11 +253,15 @@ private fun finalizeVideos(
             if (video.videoTitle.isBlank() && !hosterName.isNullOrBlank()) {
                 video = video.copy(videoTitle = hosterName)
             }
-            if (video.usesHttpServer() && httpSource != null && localServers != null) {
-                val port = localServers.ensureStarted(httpSource)
-                if (port != null) {
-                    video = video.copyHttpServer(port)
-                }
+            if (video.usesHttpServer()) {
+                val server = checkNotNull(localServers) { "Local playback is unavailable" }
+                val playbackSource = checkNotNull(httpSource) { "Source does not support local playback" }
+                val origin = server.ensureStarted(playbackSource)
+                video = video.copy(
+                    videoUrl = LOCAL_PLAYBACK_PLACEHOLDER.replace(video.videoUrl, origin),
+                    audioTracks = video.audioTracks.map { it.copy(url = LOCAL_PLAYBACK_PLACEHOLDER.replace(it.url, origin)) },
+                    subtitleTracks = video.subtitleTracks.map { it.copy(url = LOCAL_PLAYBACK_PLACEHOLDER.replace(it.url, origin)) },
+                )
             }
             hosterByIdentity[video] = hosterName
             video
