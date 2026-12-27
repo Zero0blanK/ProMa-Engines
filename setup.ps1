@@ -21,6 +21,18 @@ include(":anime-engine")
 project(":anime-engine").projectDir = file("../engine")
 '@
 }
+# Pin the android-jar Maven repo to the exact commit matching Suwayomi $commit so upstream
+# updates to the moving android-jar branch never break reproducible builds.
+$buildGradle = Join-Path $upstream 'build.gradle.kts'
+$buildContent = Get-Content -Path $buildGradle -Raw
+$pinnedContent = $buildContent.Replace(
+  'Suwayomi-Server/raw/android-jar/',
+  'Suwayomi-Server/raw/8d4db0594605e6567a39e4537564d9b5e7e90b7e/'
+)
+if ($pinnedContent -ne $buildContent) {
+  Set-Content -Path $buildGradle -Value $pinnedContent -NoNewline
+}
+
 # Suwayomi's server module runs the Kotlin compiler out of its default heap.
 Set-Content -Path (Join-Path $upstream 'gradle.properties') -Value @'
 org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g

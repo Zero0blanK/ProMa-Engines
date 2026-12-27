@@ -22,6 +22,11 @@ project(":anime-engine").projectDir = file("../engine")
 KTS
 fi
 
+# Pin the android-jar Maven repo to the exact commit matching Suwayomi $commit so upstream
+# updates to the moving android-jar branch never break reproducible builds.
+sed -i.bak 's|Suwayomi-Server/raw/android-jar/|Suwayomi-Server/raw/8d4db0594605e6567a39e4537564d9b5e7e90b7e/|g' "$upstream/build.gradle.kts"
+rm -f "$upstream/build.gradle.kts.bak"
+
 # Suwayomi's server module runs the Kotlin compiler out of its default heap.
 printf 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx4g\n' > "$upstream/gradle.properties"
 echo "Ready. Build with: (cd upstream && ./gradlew :anime-engine:releaseAssets)"
